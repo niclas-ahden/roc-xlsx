@@ -2342,6 +2342,38 @@ ZIP CRC loop, and namespace adapter accounted for 355, 348, and 279
 of 1,521 direct samples. The XLSX shared-string callback accounted for
 121 samples. All three drivers completed with the expected counts.
 
+Using published namespace-aware events to decode an ordinary scalar row
+without a subtree raised wide-iteration CPU by 52.9–61.3%. Mixed values
+used 55.3% more CPU after replaying rows with unsupported shapes.
+Formula-wide iteration stayed within 0.4%. All 133 tests passed,
+including accepting ordinary scalar rows and matching the stock reader's
+results, capacities, and error order. In matched runs reading 5,242,880
+numeric cells, direct samples in reported reference-count routines rose
+from 248 of 1,676 to 469 of 1,672. The event path stayed local.
+
+Returning a formula and its decoded cache directly and specializing a
+single cell-reference attribute each stayed within 0.6% across five
+reader controls. Returning an attribute-free formula before decoding its
+metadata stayed within 0.8% across three controls. Copying the validated
+numeric spelling directly when writing edited rows stayed within 0.5%
+across four edit fixtures. The timed edited outputs matched byte for byte
+and passed independent CRC checks. These trials stayed local.
+
+An eager collection trial using the published namespace-aware source fold
+raised CPU time by 27.0–33.4% across three wide fixtures and by 72.8–87.6%
+on the mixed and formula fixtures. The fold scans the document before
+falling back to the stock collector on unsupported rows. All 134 package
+tests passed. The trial stayed local.
+
+Reapplying the prepared subtree reader to the current XLSX code with a
+local roc-parser override reduced CPU time by 42.5–49.8% on four wide
+iteration fixtures and 29.8% on mixed typed values. Shared-string open
+used 7.4% less CPU. Wide collection used 48.7% less CPU, with peak RSS
+rising from 104.3 MiB to 127.5 MiB. The build used the published ZIP and
+CRC32 dependencies. All 488 package and dependency tests and all 11
+workbook and LibreOffice checks passed. The prepared reader requires the
+local parser API.
+
 In five matched trials of 32 sheets with 12,500 data rows, published roc-zip
 RC5 took 1.025 s median CPU and published RC6 took 1.024 s. Wide iteration
 and shared-string open changed by less than 1%. RC6 updates DEFLATE to RC2
