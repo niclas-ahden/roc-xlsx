@@ -370,7 +370,8 @@ Xlsx :: [].{
 		## cells, conditional formats and so on. A row keeps the attributes it
 		## had, such as its height. Cells are written from their [Cell]
 		## records, text as inline strings and dates in the workbook's date
-		## system. Formula results elsewhere can be stale once cells change, so
+		## system; a cell's other attributes, such as the `cm` metadata index
+		## of a dynamic array formula, are not kept. Formula results elsewhere can be stale once cells change, so
 		## the workbook asks Excel to recalculate when it opens, and its
 		## calculation chain, which Excel rebuilds, is dropped. Every other
 		## part is saved unchanged.
