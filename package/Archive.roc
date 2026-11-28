@@ -100,37 +100,15 @@ Archive :: {
 	## original order, with its name and compressed payload unchanged, then
 	## the central directory. ZIP headers are written afresh.
 	chunks : Archive -> Iter(List(U8))
-	chunks = |source| {
-		if source.removed.is_empty() and source.replaced.is_empty() {
-			return copied_chunks(source.bytes, source.entries)
-		}
+	chunks = |{ bytes, entries, replaced, removed, .. }| {
+		mode = if (replaced.is_empty() and removed.is_empty()) CopyAll else Edited({ replaced, removed })
 		Iter.custom(
 			Writing({ at: 0, output: Zip.writer({}) }),
-			Ok(source.entries.len() - source.removed.len() + 1),
-			|state|
-				match state {
-					Writing({ at, output }) => {
-						var $at = at
-						while !source.removed.is_empty() and $at < source.entries.len() and source.removed.contains(key_at(source, $at)) {
-							$at = $at + 1
-						}
-						match source.entries.get($at) {
-							Ok(entry) => {
-								replaced = if (source.replaced.is_empty()) Err(Missing) else source.replaced.get(Archive.ascii_lowercase(entry.path))
-								item = match replaced {
-									Ok(content) => Content({ path: entry.path, content })
-									Err(_) => Copied(Zip.compressed(source.bytes, entry) ?? crash "roc-xlsx bug: Archive.open checked the entry's compressed data")
-								}
-								match Zip.add(output, item) {
-									Ok(added) => Ok((added.chunk, Writing({ at: $at + 1, output: added.writer })))
-									Err(_) => crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to write one"
-								}
-							}
-							_ => Ok((Zip.finish(output), Written))
-						}
-					}
-					Written => Err(NoMore)
-				},
+			Ok(entries.len() - removed.len() + 1),
+			|state| match mode {
+				CopyAll => copied_chunk_step(bytes, entries, state)
+				Edited(edits) => edited_chunk_step(bytes, entries, edits, state)
+			},
 		)
 	}
 
@@ -253,26 +231,49 @@ Archive :: {
 	}
 }
 
-# This iterator needs only the validated source and its ordered entries.
-copied_chunks : List(U8), List(Zip.Entry) -> Iter(List(U8))
-copied_chunks = |bytes, entries|
-	Iter.custom(
-		Writing({ at: 0, output: Zip.writer({}) }),
-		Ok(entries.len() + 1),
-		|state|
-			match state {
-				Writing({ at, output }) =>
-					match entries.get(at) {
-						Ok(entry) => {
-							copied = Zip.compressed(bytes, entry) ?? crash "roc-xlsx bug: Archive.open checked the entry's compressed data"
-							added = Zip.add(output, Copied(copied)) ?? crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to write one"
-							Ok((added.chunk, Writing({ at: at + 1, output: added.writer })))
-						}
-						Err(_) => Ok((Zip.finish(output), Written))
+ChunkState : [Writing({ at : U64, output : Zip.Writer }), Written]
+
+# Keep the copied-only writer step separate from the content/replacement arm.
+copied_chunk_step : List(U8), List(Zip.Entry), ChunkState -> Try((List(U8), ChunkState), [NoMore])
+copied_chunk_step = |bytes, entries, state|
+	match state {
+		Writing({ at, output }) =>
+			match entries.get(at) {
+				Ok(entry) => {
+					copied = Zip.compressed(bytes, entry) ?? crash "roc-xlsx bug: Archive.open checked the entry's compressed data"
+					added = Zip.add(output, Copied(copied)) ?? crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to write one"
+					Ok((added.chunk, Writing({ at: at + 1, output: added.writer })))
+				}
+				Err(_) => Ok((Zip.finish(output), Written))
+			}
+		Written => Err(NoMore)
+	}
+
+edited_chunk_step : List(U8), List(Zip.Entry), { replaced : Dict(Str, List(U8)), removed : Set(Str) }, ChunkState -> Try((List(U8), ChunkState), [NoMore])
+edited_chunk_step = |bytes, entries, { replaced, removed }, state|
+	match state {
+		Writing({ at, output }) => {
+			var $at = at
+			while !removed.is_empty() and $at < entries.len() and removed.contains(key_at(entries, $at)) {
+				$at = $at + 1
+			}
+			match entries.get($at) {
+				Ok(entry) => {
+					replacement = if (replaced.is_empty()) Err(Missing) else replaced.get(Archive.ascii_lowercase(entry.path))
+					item = match replacement {
+						Ok(content) => Content({ path: entry.path, content })
+						Err(_) => Copied(Zip.compressed(bytes, entry) ?? crash "roc-xlsx bug: Archive.open checked the entry's compressed data")
 					}
-				Written => Err(NoMore)
-			},
-	)
+					match Zip.add(output, item) {
+						Ok(added) => Ok((added.chunk, Writing({ at: $at + 1, output: added.writer })))
+						Err(_) => crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to write one"
+					}
+				}
+				_ => Ok((Zip.finish(output), Written))
+			}
+		}
+		Written => Err(NoMore)
+	}
 
 # Keep the normalized path as the key. Feed common short path lengths to the
 # hasher in fixed-width pieces while preserving full string equality.
@@ -321,9 +322,9 @@ lookup = |archive, name| {
 	archive.entries.get(at).map_err(|_| missing)
 }
 
-key_at : Archive, U64 -> Str
-key_at = |archive, at|
-	match archive.entries.get(at) {
+key_at : List(Zip.Entry), U64 -> Str
+key_at = |entries, at|
+	match entries.get(at) {
 		Ok(entry) => Archive.ascii_lowercase(entry.path)
 		Err(_) => ""
 	}
