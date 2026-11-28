@@ -1204,6 +1204,27 @@ saved 7.8–8.7% CPU on full traversal, 4.6% on the many-entry whole
 repack, and 0.8–3.2% on streamed saves. This combined build also passed
 all 245 tests and wrote byte-identical archives with valid CRCs.
 
+Combining the read-side single insertion with the two writer changes on
+the exact pinned ZIP release used 15.2–15.8% less CPU on large-directory
+opens, 7.8–8.5% less on full traversal, and 5.7–7.0% less on streamed
+saves. Mixed and shared-string opens stayed within 0.5%. Direct samples
+in Wyhash and its feed routine fell from 232 of 1,522 to 128 of 1,520 in
+matched 700-open profiles.
+
+Giving the ZIP writer the validated entry count for whole repacks
+saved a further 14.9–16.7% CPU on the three large-directory fixtures.
+The many-entry stream, which still starts with an empty table, used
+1.8% more CPU in that trial. Direct Wyhash samples fell from 121 of
+1,506 to 57 of 1,507 during matched 480-repack profiles. All 246
+package and dependency tests passed and archive bytes and CRCs matched.
+Both variants use local ZIP overrides.
+
+Feeding 16–23-byte writer names to the seeded hasher as two fixed-width
+writes used 5.9–6.3% less CPU for traversal on the two short-name-heavy
+archives. The mixed and long-name traversal controls stayed within 0.6%.
+All 247 package and dependency tests passed, including exact path equality
+and duplicate diagnostics across the neighboring lengths.
+
 Against its matched compact-and-bulk baseline, a 32-bit ordinal table
 kept ordinary open CPU within 2%. At 98,304 entries it used 2.7% less CPU
 and 3.0 MiB less peak RSS. At 131,072 entries CPU was flat and peak RSS
@@ -1286,6 +1307,11 @@ holdouts were effectively flat. The Unicode holdout had wider timing
 variation. All 129 tests passed, with 968 differential inputs covering
 XML-only whitespace, Unicode boundaries, escapes, and preservation.
 The short-text variant stays local.
+
+Recognizing canonical boolean caches before XML whitespace trimming
+used 1.6% less CPU on a boolean-heavy checklist and 1.2% less on the
+mixed values scan. An all-padded checklist and numeric-wide iteration
+stayed within 0.4%. Counts matched on all controls.
 
 Reusing the DEFLATE workspace for streamed entries of 32–16,384 bytes
 used 25.9% less CPU for 20,000 one-row sheets, 19.4% less for 2,048
@@ -1441,6 +1467,12 @@ before switching to Roc's built-in ASCII case-insensitive comparison and
 In a mixed scan of 192 named sheets, median wall time went from 0.776 s to
 0.754 s. Both results use four paired trials. The single-sheet control
 stayed within run variation.
+
+Retaining a worksheet-name dictionary constructed inside the XML fold
+used 11.1% less CPU for repeated 2,048-sheet lookups and 112.8% more
+for opening the same workbook alone. Direct copy samples rose from 61
+to 230 across 1,519 main-thread samples per arm. The insertion path
+repeatedly copied reference-counted dictionary entries as it grew.
 
 On a workbook with 20,737 cell formats, classifying each referenced custom
 number format once reduced median time for six opens from 0.885 s to 0.829 s
