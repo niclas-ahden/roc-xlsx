@@ -1225,6 +1225,15 @@ archives. The mixed and long-name traversal controls stayed within 0.6%.
 All 247 package and dependency tests passed, including exact path equality
 and duplicate diagnostics across the neighboring lengths.
 
+The complete local override combines single insertion during directory
+read and write, packed local headers, fixed-width hashing for short names,
+and the whole-save capacity hint. Against the stock dependency, it used
+14.2–14.8% less CPU for large-directory opens, 8.5–14.1% less on full
+traversal, 20.6% less on the many-entry whole repack, and 7.0–8.7% less
+on streamed saves. Mixed and shared-string opens stayed within 0.8%.
+All 247 tests passed, and paired
+archives matched byte for byte and passed CRC checks.
+
 Against its matched compact-and-bulk baseline, a 32-bit ordinal table
 kept ordinary open CPU within 2%. At 98,304 entries it used 2.7% less CPU
 and 3.0 MiB less peak RSS. At 131,072 entries CPU was flat and peak RSS
@@ -1473,6 +1482,23 @@ used 11.1% less CPU for repeated 2,048-sheet lookups and 112.8% more
 for opening the same workbook alone. Direct copy samples rose from 61
 to 230 across 1,519 main-thread samples per arm. The insertion path
 repeatedly copied reference-counted dictionary entries as it grew.
+
+Building a pre-sized worksheet-name index after validation saved 57.1%
+CPU for repeated selections on the 2,048-sheet workbook and 9.0% on the
+192-sheet workbook. The 2,048-sheet open-only control used 1.0% more CPU.
+Named reads on one and 192 sheets stayed within 0.4%. Workbooks with at
+least 64 worksheets use the index. It records only selectable worksheets,
+while validation still detects name collisions across all tabs.
+With the boolean-cache change also present, the 2,048-sheet selection
+gain held at 57.1% and open-only CPU rose 2.3%. In the matched profiles,
+direct samples in the benchmark's selection loop fell from 890 of
+1,519 to nine of 1,517. Both arms resolved 819,200 names.
+
+The row iterator now retains only the fields it uses. On wide
+iteration, its median peak RSS was 18.2 MiB versus 21.1 MiB with the
+original index build, with substantial variation across runs. CPU
+stayed within 0.2% on wide iteration and was flat on the first-row
+control. The mixed values scan used 0.7% less CPU. All counts matched.
 
 On a workbook with 20,737 cell formats, classifying each referenced custom
 number format once reduced median time for six opens from 0.885 s to 0.829 s

@@ -339,19 +339,22 @@ Xlsx :: [].{
 		## without retaining that buffer.
 		rows : Sheet -> Iter(Try(Row, RowsError))
 		rows = |sheet| {
-			workbook = sheet.workbook
+			archive = sheet.workbook.archive
+			limits = sheet.workbook.limits
+			context = sheet.workbook.context
+			part = sheet.entry.part
 			Iter.custom(
 				Unopened,
 				Err(Unknown),
 				|state|
-					match (state, sheet.entry.part) {
+					match (state, part) {
 						(Unopened, NoPart) => Err(NoMore)
 						(Unopened, Part(worksheet)) =>
-							match worksheet_walker(workbook.archive, workbook.limits, worksheet) {
-								Ok(start) => next_row(workbook.context, start, 0)
+							match worksheet_walker(archive, limits, worksheet) {
+								Ok(start) => next_row(context, start, 0)
 								Err(failure) => Ok((Err(rows_error(failure)), Ended))
 							}
-						(Reading({ walker: current, previous }), _) => next_row(workbook.context, current, previous)
+						(Reading({ walker: current, previous }), _) => next_row(context, current, previous)
 						(Ended, _) => Err(NoMore)
 					},
 			)
