@@ -36,3 +36,24 @@ is in `sample.txt`.
 
 For peak resident memory, run both unprofiled modes with the same fixture and
 one scan. Use `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux.
+
+## Sampling results
+
+On Apple silicon with Roc 0.1.0-RC2, the 50,000-row fixture was a 1.5 MB ZIP
+archive with 11.4 MB of worksheet XML. The initial fold profile showed time in
+per-event namespace resolution and allocations for staging each element's
+children. The reader now uses `XmlNs.Reader.element` to parse one selected
+subtree at a time and reuse in-scope namespace bindings. Five alternating
+single-scan trials of the initial and integrated readers gave these medians.
+
+| Mode | Initial wall time | Integrated wall time | Integrated peak RSS |
+| --- | ---: | ---: | ---: |
+| Fold | 0.785 s | 0.676 s | 17.56 MiB |
+| Collect | 0.838 s | 0.684 s | 54.00 MiB |
+
+Repeating the commands above with four-second recordings on the integrated
+reader produced 2,993 fold samples and 3,019 collect samples on the main
+thread. Both runs verified 600,000 rows and 3,000,000 cells across 12 scans.
+XML tokenization and ZIP CRC checking remained visible in the fold profile.
+The sampler reported peak physical footprints of 16.7M for fold and 53.1M
+for collect.
