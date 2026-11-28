@@ -340,7 +340,9 @@ def corpus(directory):
         ),
         compatible_sheet: worksheet(
             '<row r="1"><c r="A1" s="1"><v>1.5</v></c><c r="B1" s="2"><v>45000</v></c><c r="C1" s="3"><v>45000</v></c>'
-            '<c r="D1" s="4"><v>45000</v></c><c r="E1" s="5"><v>45000</v></c><c r="F1" s="6"><v>45000</v></c></row>'
+            '<c r="D1" s="4"><v>45000</v></c><c r="E1" s="5"><v>45000</v></c><c r="F1" s="6"><v>45000</v></c>'
+            # Metadata attributes a rewrite keeps on unchanged cells.
+            '<c r="G1" cm="1"><f t="array" ref="G1:G2">A1:A2</f><v>1.5</v></c><c r="H1" vm="1"><v>2</v></c><c r="I1" ph="1" t="inlineStr"><is><t>p</t></is></c></row>'
             + alternate('<row r="2"><c r="A2"><v>9</v></c></row>', '<row r="2" ht="30" customHeight="1"><c r="A2" t="inlineStr"><is><t>fallback</t></is></c></row><row r="3"/>')
             + '<row r="4"><c r="A4"><v>4</v></c>' + alternate('<c r="B4"><v>9</v></c>', alternate('<c r="C4"><v>9</v></c>', '<c r="D4"><v>4</v></c>')) + '</row>'
             + '<row r="5"><c r="A5"><f>1+1</f>' + alternate('<v>9</v>', '<v>2</v>') + '</c><c r="B5">' + alternate('<v>9</v>', '') + '</c>'

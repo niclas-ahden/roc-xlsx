@@ -19,7 +19,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from make_fixtures import corpus
-from snapshot import VERSION, children, pretty, snapshot
+from snapshot import VERSION, children, column_number, pretty, snapshot
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCAL_HEADER = struct.Struct("<4s5H3I2H")
@@ -238,6 +238,22 @@ def row_attributes(xml):
     return rows
 
 
+def cell_attributes(xml):
+    """Each cell's attributes but r, s and t, by row and column, for the
+    cells a reader sees. A rewrite writes every cell back unchanged."""
+    cells, number = {}, 0
+    root = ET.fromstring(xml)
+    ns = {"s": root.tag[1:].split("}")[0]}
+    for grid in root.findall("s:sheetData", ns):
+        for row in children(grid, ns, "row"):
+            number, column = int(row.get("r", number + 1)), 0
+            for cell in children(row, ns, "c"):
+                reference = cell.get("r")
+                column = column + 1 if reference is None else column_number(reference)
+                cells[(number, column)] = {key: value for key, value in cell.attrib.items() if key not in ("r", "s", "t")}
+    return cells
+
+
 def compare_edit(original, rewritten):
     """Parts outside an edit keep their stored bytes, worksheets keep all
     but their rows and dimension, the calculation chain is dropped, and the
@@ -261,6 +277,8 @@ def compare_edit(original, rewritten):
                     raise AssertionError(f"{rewritten.name}: an edit changed a worksheet outside its rows: {name}")
                 if row_attributes(left.read(name)) != row_attributes(right.read(name)):
                     raise AssertionError(f"{rewritten.name}: an edit changed the attributes of a row: {name}")
+                if cell_attributes(left.read(name)) != cell_attributes(right.read(name)):
+                    raise AssertionError(f"{rewritten.name}: an edit changed the attributes of an unchanged cell: {name}")
                 if any(child.tag.endswith("}dimension") for child in ET.fromstring(right.read(name))):
                     raise AssertionError(f"{rewritten.name}: an edit kept a dimension that no longer describes the rows: {name}")
             elif kind == "officeDocument":

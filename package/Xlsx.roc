@@ -377,8 +377,10 @@ Xlsx :: [].{
 		## cells, conditional formats and so on. A row keeps the attributes it
 		## had, such as its height. Cells are written from their [Cell]
 		## records, text as inline strings and dates in the workbook's date
-		## system; a cell's other attributes, such as the `cm` metadata index
-		## of a dynamic array formula, are not kept. Formula results elsewhere can be stale once cells change, so
+		## system. A cell written back as it was read keeps its other
+		## attributes, such as the `cm` metadata of a dynamic array formula or
+		## the `vm` of a value with rich data; a changed cell does not, as they
+		## described what it held before. Formula results elsewhere can be stale once cells change, so
 		## the workbook asks Excel to recalculate when it opens, and its
 		## calculation chain, which Excel rebuilds, is dropped. Every other
 		## part is saved unchanged.
@@ -388,7 +390,7 @@ Xlsx :: [].{
 			check_rows(sheet.entry.name, replacement, workbook.context.formats.len())?
 			unreadable = |failure| Unreadable(rows_error(failure))
 			part = read_part(workbook.archive, workbook.limits, sheet.entry.part, MaxWorksheetBytes) ? unreadable
-			text = edited_worksheet(part, workbook.limits, replacement, workbook.context.system) ? unreadable
+			text = edited_worksheet(part, workbook.limits, workbook.context, replacement) ? unreadable
 			edited = workbook.archive.replace(part.path, text)
 			archive = recalculate(edited, workbook.limits, workbook.metadata) ? unreadable
 			Ok({ ..workbook, archive })
@@ -2480,7 +2482,7 @@ created_worksheet = |sheet, values| {
 			}
 		}
 		if !$cells.is_empty() {
-			$xml = $xml.concat(render_row("", { number: $index.to_u32_wrap(), cells: $cells }, Date1900, []).to_utf8())
+			$xml = $xml.concat(render_row("", { number: $index.to_u32_wrap(), cells: $cells }, Date1900, [], Dict.empty()).to_utf8())
 		}
 	}
 	Ok($xml.concat("</sheetData></worksheet>".to_utf8()))
@@ -2530,23 +2532,43 @@ check_rows = |sheet, rows, format_count| {
 # A sheetData element, rendered a row at a time so that the XML tree only
 # ever holds one row. Element names take the prefix of the worksheet they
 # go into; rows keep the attributes given for their number.
-sheet_data : Str, List(Xlsx.Row), [Date1900, Date1904], Dict(U32, List((Str, Str))) -> List(U8)
-sheet_data = |prefix, rows, system, row_attributes| {
+sheet_data : Str, List(Xlsx.Row), [Date1900, Date1904], Dict(U32, List((Str, Str))), Dict(U64, Kept) -> List(U8)
+sheet_data = |prefix, rows, system, row_attributes, kept| {
 	var $xml = "<${prefix}sheetData>".to_utf8()
 	for row in rows {
-		$xml = $xml.concat(render_row(prefix, row, system, row_attributes.get(row.number) ?? []).to_utf8())
+		$xml = $xml.concat(render_row(prefix, row, system, row_attributes.get(row.number) ?? [], kept).to_utf8())
 	}
 	$xml.concat("</${prefix}sheetData>".to_utf8())
 }
 
-render_row : Str, Xlsx.Row, [Date1900, Date1904], List((Str, Str)) -> Str
-render_row = |prefix, row, system, extra| {
+render_row : Str, Xlsx.Row, [Date1900, Date1904], List((Str, Str)), Dict(U64, Kept) -> Str
+render_row = |prefix, row, system, extra, kept| {
 	attributes = Dict.from_list(extra.prepend(("r", row.number.to_str())))
-	Element.new_lossy("${prefix}row", attributes, row.cells.map(|cell| cell_node(prefix, row.number, cell, system)), Drop).render()
+	Element.new_lossy("${prefix}row", attributes, row.cells.map(|cell| cell_node(prefix, row.number, cell, system, kept_attributes(kept, row.number, cell))), Drop).render()
 }
 
-cell_node : Str, U32, Xlsx.Cell, [Date1900, Date1904] -> Node
-cell_node = |prefix, row, cell, system| {
+# A cell as read, with the attributes the Cell record does not model, such
+# as cm, vm and ph.
+Kept : { cell : Xlsx.Cell, attributes : List((Str, Str)) }
+
+kept_key : U32, U32 -> U64
+kept_key = |row, column| row.to_u64() * 65_536 + column.to_u64()
+
+# A cell written back as it was read keeps its other attributes. A changed
+# cell does not: they described what it held before.
+kept_attributes : Dict(U64, Kept), U32, Xlsx.Cell -> List((Str, Str))
+kept_attributes = |kept, row, cell|
+	if kept.is_empty() {
+		[]
+	} else {
+		match kept.get(kept_key(row, cell.column)) {
+			Ok(original) if original.cell == cell => original.attributes
+			_ => []
+		}
+	}
+
+cell_node : Str, U32, Xlsx.Cell, [Date1900, Date1904], List((Str, Str)) -> Node
+cell_node = |prefix, row, cell, system, extra| {
 	element = |local, attributes, children| Node.element("${prefix}${local}", Dict.from_list(attributes), children)
 	value = |text| element("v", [], [cell_text(text)])
 	xf = cell.style.xf_index()
@@ -2564,7 +2586,7 @@ cell_node = |prefix, row, cell, system| {
 		Error(error) => { kind: [("t", "e")], content: [value(cell_error_code(error))] }
 		IsoDate(text) => { kind: [("t", "d")], content: [value(text)] }
 	}
-	element("c", located.concat(kind), formula.concat(content))
+	element("c", if (extra.is_empty()) located.concat(kind) else located.concat(kind).concat(extra), formula.concat(content))
 }
 
 formula_nodes : Str, Xlsx.Formula -> List(Node)
@@ -2796,8 +2818,9 @@ splice = |part, declaration, edits| {
 # sheetData element stays as it was, but for the dimension element, which
 # would no longer describe the rows. A row keeps the attributes it had in
 # the file, such as its height, except the column span hint.
-edited_worksheet : Part, Xlsx.Limits, List(Xlsx.Row), [Date1900, Date1904] -> Try(List(U8), Failure)
-edited_worksheet = |part, limits, rows, system| {
+edited_worksheet : Part, Xlsx.Limits, Context, List(Xlsx.Row) -> Try(List(U8), Failure)
+edited_worksheet = |part, limits, context, rows| {
+	system = context.system
 	read = marks(part, limits)?
 	grid = read.marks.find_first(|mark| mark.depth == 1 and is_sheet_name(mark.name, "sheetData")) ? |_| InvalidContainer({ part: part.path, name: "sheetData", reason: Missing })
 	in_grid = |mark| mark.depth == 2 and mark.start > grid.start and mark.end <= grid.end
@@ -2840,7 +2863,15 @@ edited_worksheet = |part, limits, rows, system| {
 			}
 			$state
 		}
-	data = sheet_data(name_prefix(grid.name), rows, system, attributes.rows)
+	# Cells with attributes beyond r, s and t are read again only in sheets
+	# that have such attributes at all.
+	kept =
+		if ["cm=", "vm=", "ph="].any(|name| part.text.contains(name)) {
+			kept_cells(part, limits, context)?
+		} else {
+			Dict.empty()
+		}
+	data = sheet_data(name_prefix(grid.name), rows, system, attributes.rows, kept)
 	dimension = read.marks
 		.keep_if(|mark| mark.depth == 1 and is_sheet_name(mark.name, "dimension"))
 		.map(|mark| { start: mark.start, end: mark.end, insert: [] })
@@ -2848,6 +2879,44 @@ edited_worksheet = |part, limits, rows, system| {
 	# CT_Worksheet puts dimension before sheetData.
 	edits = dimension.keep_if(|mark| mark.start < grid.start).append(replaced).concat(dimension.keep_if(|mark| mark.start > grid.end))
 	Ok(splice(part, read.declaration, edits))
+}
+
+# The cells of a worksheet that have attributes the Cell record does not
+# model, keyed by coordinate, alternate content selected as for reading.
+kept_cells : Part, Xlsx.Limits, Context -> Try(Dict(U64, Kept), Failure)
+kept_cells = |part, limits, context| {
+	read = fold_elements(
+		part,
+		limits,
+		Spreadsheet,
+		["worksheet", "sheetData", "row"],
+		WorksheetGrid,
+		{ previous: 0.U32, cells: Dict.empty() },
+		|state, element| {
+			row = read_row(part.path, context, state.previous, element)?
+			var $column = 0.U32
+			var $at = 0.U64
+			var $cells = state.cells
+			for child in selected(element.children) {
+				match child {
+					Element(c) if is_sheet_name(c.name, "c") => {
+						cell = row.cells.get($at) ? |_| InvalidContainer({ part: part.path, name: "row", reason: Missing })
+						$at = $at + 1
+						$column = cell.column
+						extra = c.attributes
+							.keep_if(|item| !(item.name.namespace == NoNamespace and ["r", "s", "t"].contains(item.name.local)))
+							.map(|item| (qualified(item.name), item.value))
+						if !extra.is_empty() {
+							$cells = $cells.insert(kept_key(row.number, $column), { cell, attributes: extra })
+						}
+					}
+					_ => {}
+				}
+			}
+			Ok({ previous: row.number, cells: $cells })
+		},
+	)?
+	Ok(read.cells)
 }
 
 # Mark the workbook for recalculation and drop its calculation chain, both
@@ -3166,9 +3235,9 @@ expect {
 		{ column: 3, value: Text("cached"), formula: SharedFormula({ group: 2, role: Source({ text: "A1&\"<\"", range: "C1:C2" }) }), style: { xf: 1, format: Code("0") } },
 		{ column: 4, value: Blank, formula: DataTableFormula({ range: "D1:E2", input: RowAndColumn({ row: Cell("A1"), column: Deleted("B1") }) }), style: { xf: 0, format: Code("General") } },
 	]
-	nodes = cells.map(|cell| cell_node("x:", 1, cell, Date1900))
+	nodes = cells.map(|cell| cell_node("x:", 1, cell, Date1900, []))
 	match Element.new("x:row", Dict.single("r", "1"), nodes) {
-		Ok(checked) => checked.render() == render_row("x:", { number: 1, cells }, Date1900, [])
+		Ok(checked) => checked.render() == render_row("x:", { number: 1, cells }, Date1900, [], Dict.empty())
 		Err(_) => Bool.False
 	}
 }
@@ -3205,6 +3274,32 @@ expect {
 		and edited.sheet("S")?.read_rows()? == reread
 		and text.starts_with("<x:worksheet xmlns:x='${sheet_ns}' xmlns:e='urn:e'><x:cols><x:col min='1' max='1' width='20'/></x:cols><x:sheetData><x:row r=\"1\" ht=\"30\" e:custom=\"k&amp;\">")
 		and text.ends_with("</x:sheetData><x:mergeCells count='1'><x:mergeCell ref='A1:B1'/></x:mergeCells></x:worksheet>")
+}
+
+## A cell written back unchanged keeps its metadata attributes; a changed one drops them.
+expect {
+	office = office_rel_ns
+	namespace = sheet_ns
+	sheet = "<worksheet xmlns='${namespace}' xmlns:x='urn:x'><sheetData><row r='1'><c r='A1' cm='1'><f t='array' ref='A1:A2'>B1:B2</f><v>1</v></c><c r='B1' vm='2' x:k='v'><v>5</v></c><c r='C1' ph='1' t='inlineStr'><is><t>a</t></is></c></row></sheetData></worksheet>"
+	parts = [
+		{ path: "[Content_Types].xml", content: "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'/>".to_utf8() },
+		{ path: "_rels/.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='r1' Type='${office}/officeDocument' Target='book.xml'/></Relationships>".to_utf8() },
+		{ path: "book.xml", content: "<workbook xmlns='${namespace}' xmlns:r='${office}'><sheets><sheet name='S' r:id='s'/></sheets></workbook>".to_utf8() },
+		{ path: "_rels/book.xml.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='s' Type='${office}/worksheet' Target='s.xml'/></Relationships>".to_utf8() },
+		{ path: "s.xml", content: sheet.to_utf8() },
+	]
+	workbook = Xlsx.open(Archive.create(parts), {})?
+	data = workbook.sheet("S")?
+	rows = data.read_rows()?
+	row = rows.first()?
+	same = part_text(data.with_rows(rows)?.to_bytes(), "s.xml")
+	changed_cells = row.cells.map(|cell| if (cell.column == 2) { ..cell, value: Number(Xlsx.Number.("6")) } else cell)
+	changed = part_text(data.with_rows([{ ..row, cells: changed_cells }])?.to_bytes(), "s.xml")
+	same.contains("<c r=\"A1\" cm=\"1\">")
+		and same.contains("<c r=\"B1\" vm=\"2\" x:k=\"v\">")
+		and same.contains("<c r=\"C1\" t=\"inlineStr\" ph=\"1\">")
+		and changed.contains("<c r=\"A1\" cm=\"1\">")
+		and changed.contains("<c r=\"B1\"><v>6</v></c>")
 }
 
 ## Reading rows and writing them back keeps every cell.
