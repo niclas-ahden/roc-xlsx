@@ -5,6 +5,7 @@ No downloaded spreadsheets or Excel-generated XML are used.
 """
 
 import argparse
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
@@ -150,6 +151,24 @@ def corpus(directory):
         ),
     }
     write_zip(directory / "strict.xlsx", strict)
+
+    # Encode metadata in big-endian UTF-16 and the worksheet in little-endian
+    # UTF-16. The explicit BOMs make these fixture bytes host-independent.
+    utf16_book = "books/main.xml"
+    utf16_sheet = "books/data.xml"
+    workbook_xml = (
+        f'{XML}<workbook xmlns="{SHEET}" xmlns:r="{OFFICE}"><sheets>'
+        '<sheet name="Ångström" sheetId="1" r:id="tab"/></sheets></workbook>'
+    )
+    worksheet_xml = worksheet('<row r="1"><c r="A1" t="inlineStr"><is><t>零 🥝</t></is></c></row>')
+    utf16 = {
+        "[Content_Types].xml": content_types(utf16_book, [utf16_sheet]),
+        "_rels/.rels": relationships([("book", "officeDocument", utf16_book, "")]),
+        utf16_book: BOM_UTF16_BE + workbook_xml.replace('encoding="UTF-8"', 'encoding="UTF-16"').encode("utf-16-be"),
+        "books/_rels/main.xml.rels": relationships([("tab", "worksheet", "data.xml", "")]),
+        utf16_sheet: BOM_UTF16_LE + worksheet_xml.replace('encoding="UTF-8"', 'encoding="UTF-16"').encode("utf-16-le"),
+    }
+    write_zip(directory / "utf16.xlsx", utf16)
 
 
 if __name__ == "__main__":

@@ -29,10 +29,10 @@ files in a temporary directory.
 
 The self-authored fixtures in [make_fixtures.py](make_fixtures.py) are
 regenerable with Python's standard library. They cover relationships with
-relocated parts, Strict OOXML, shared and rich text, escaped control
-characters and surrogate pairs, explicitly typed dates, style IDs, sparse and
-inferred coordinates, empty rows and worksheets, formula caches and shared
-formulas, plus an opaque binary part. View an individual fixture's independent
+relocated parts, Strict OOXML, both UTF-16 byte orders, shared and rich text,
+escaped control characters and surrogate pairs, explicitly typed dates, style
+IDs, sparse and inferred coordinates, empty rows and worksheets, formula
+caches and shared formulas, plus an opaque binary part. View an individual fixture's independent
 snapshot with the following commands.
 
 ```sh
