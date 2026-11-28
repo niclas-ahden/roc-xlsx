@@ -52,6 +52,7 @@ Reader :: [].{
 		InvalidXmlEncoding(Str),
 		XmlRead({ path : Str, error : XmlNs.ReadError }),
 		UnexpectedRoot({ path : Str, expected : Str }),
+		InvalidContainer({ path : Str, name : Str, reason : [Missing, Duplicate] }),
 		MissingWorkbook,
 		MissingRelationship({ path : Str, id : Str }),
 		InvalidRelationship({ path : Str, id : Str }),
@@ -98,6 +99,7 @@ Reader :: [].{
 				workbook.limits,
 				Spreadsheet,
 				["worksheet", "sheetData", "row"],
+				OneContainer,
 				{ acc: initial, previous: 0.U32 },
 				|state, element| {
 					row = read_row(part.path, workbook.strings, state.previous, element)?
@@ -151,6 +153,7 @@ Reader :: [].{
 			limits,
 			Spreadsheet,
 			["workbook", "sheets", "sheet"],
+			AnyContainers,
 			[],
 			|sheets, element| {
 				match read_sheet(workbook_part.path, relationships, $entries, element)? {
@@ -164,6 +167,7 @@ Reader :: [].{
 			limits,
 			Spreadsheet,
 			["workbook", "workbookPr"],
+			AnyContainers,
 			Date1900,
 			|_, element| Ok(if (["true", "1"].contains(attribute(element.attributes, "date1904") ?? "0")) Date1904 else Date1900),
 		)?
@@ -171,7 +175,7 @@ Reader :: [].{
 			Ok(rel) => {
 				path = resolve_target(workbook_part.path, rel)?
 				part = read_part(source, $entries, path, limits.max_shared_strings_bytes)?
-				fold_elements(part, limits, Spreadsheet, ["sst", "si"], [], |acc, item| Ok(acc.append(rich_text(item))))?
+				fold_elements(part, limits, Spreadsheet, ["sst", "si"], AnyContainers, [], |acc, item| Ok(acc.append(rich_text(item))))?
 			}
 			Err(_) => []
 		}
@@ -296,6 +300,7 @@ read_relationships = |part, limits|
 		limits,
 		Relationships,
 		["Relationships", "Relationship"],
+		AnyContainers,
 		Dict.with_capacity(8),
 		|relationships, element| {
 			id = attribute(element.attributes, "Id") ? |_| InvalidRelationship({ path: part.path, id: "" })
@@ -426,14 +431,19 @@ ElementData : {
 	children : List(XmlNs.Node),
 }
 
-fold_elements : Part, Reader.Limits, NamespaceFamily, List(Str), a, (a, ElementData -> Try(a, Reader.ReadError)) -> Try(a, Reader.ReadError)
-fold_elements = |part, limits, family, names, initial, step| {
+fold_elements : Part, Reader.Limits, NamespaceFamily, List(Str), [OneContainer, AnyContainers], a, (a, ElementData -> Try(a, Reader.ReadError)) -> Try(a, Reader.ReadError)
+fold_elements = |part, limits, family, names, containers, initial, step| {
+	# The container is the element immediately above the nodes we deliver.
+	required = containers == OneContainer
+	parent_depth = names.len() - 2
+	parent_name = names.get(parent_depth) ?? ""
 	props : Xml.ReaderProps
 	props = { max_depth: limits.max_xml_depth, max_elements: limits.max_xml_elements, max_attributes: limits.max_xml_attributes }
 	wrap_xml_error = |error| XmlRead({ path: part.path, error })
 	var $reader = XmlNs.reader(part.text, props) ? wrap_xml_error
 	var $depth = 0.U64
 	var $matched = 0.U64
+	var $saw_container = Bool.False
 	var $acc = initial
 	while Bool.True {
 		match $reader.next() {
@@ -453,6 +463,12 @@ fold_elements = |part, limits, family, names, initial, step| {
 					}
 				} else {
 					if matches {
+						if required and $matched == parent_depth {
+							if $saw_container {
+								return Err(InvalidContainer({ path: part.path, name: parent_name, reason: Duplicate }))
+							}
+							$saw_container = Bool.True
+						}
 						$matched = $matched + 1
 					} else if $depth == 0 {
 						return Err(UnexpectedRoot({ path: part.path, expected: names.first() ?? "" }))
@@ -471,7 +487,12 @@ fold_elements = |part, limits, family, names, initial, step| {
 				$depth = $depth - 1
 				$reader = rest
 			}
-			Done => return Ok($acc)
+			Done => {
+				if required and !$saw_container {
+					return Err(InvalidContainer({ path: part.path, name: parent_name, reason: Missing }))
+				}
+				return Ok($acc)
+			}
 			Failed(error) => return Err(wrap_xml_error(error))
 		}
 	}
@@ -580,7 +601,7 @@ cell_value = |strings, kind, raw, inline| {
 
 	# An empty cache carries no typed value. String caches above distinguish
 	# a missing element from an explicitly cached empty string.
-	value = (raw ?? "").trim()
+	value = trim_xml_space(raw ?? "")
 	if value.is_empty() and ["n", "b", "e", "d", "s"].contains(kind) {
 		return Ok(Blank)
 	}
@@ -622,7 +643,7 @@ is_digit = |byte| byte >= '0' and byte <= '9'
 # parsing, and reject Roc-specific digit separators and radix prefixes.
 xml_index : Str, (Str -> Try(a, b)) -> Try(a, [InvalidIndex])
 xml_index = |raw, convert| {
-	value = raw.trim()
+	value = trim_xml_space(raw)
 	digits = if (value.starts_with("+")) value.to_utf8().drop_first(1) else value.to_utf8()
 	if digits.is_empty() or !digits.all(is_digit) {
 		Err(InvalidIndex)
@@ -630,6 +651,28 @@ xml_index = |raw, convert| {
 		convert(value).map_err(|_| InvalidIndex)
 	}
 }
+
+# XML Schema collapses only space, tab, LF and CR around typed values.
+trim_xml_space : Str -> Str
+trim_xml_space = |text| {
+	bytes = text.to_utf8()
+	var $start = 0.U64
+	var $end = bytes.len()
+	while $start < $end and is_xml_space(bytes.get($start) ?? 0) {
+		$start = $start + 1
+	}
+	while $start < $end and is_xml_space(bytes.get($end - 1) ?? 0) {
+		$end = $end - 1
+	}
+	if $start == 0 and $end == bytes.len() {
+		text
+	} else {
+		Str.from_utf8_lossy(bytes.sublist({ start: $start, len: $end - $start }))
+	}
+}
+
+is_xml_space : U8 -> Bool
+is_xml_space = |byte| byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r'
 
 parse_reference : Str -> Try({ row : U32, column : U32 }, [BadReference])
 parse_reference = |reference| {
@@ -808,7 +851,10 @@ test_sheet : Str -> Try(List(Reader.Row), Reader.ReadError)
 test_sheet = |body| test_sheet_with(body, {})
 
 test_sheet_with : Str, Reader.Limits -> Try(List(Reader.Row), Reader.ReadError)
-test_sheet_with = |body, limits| {
+test_sheet_with = |body, limits| test_worksheet("<s:sheetData>${body}</s:sheetData>", limits)
+
+test_worksheet : Str, Reader.Limits -> Try(List(Reader.Row), Reader.ReadError)
+test_worksheet = |body, limits| {
 	office = office_rel_ns
 	relationships = relationships_ns
 	namespace = sheet_ns
@@ -817,7 +863,7 @@ test_sheet_with = |body, limits| {
 		{ path: "_rels/.rels", content: "<Relationships xmlns='${relationships}'><Relationship Id='r1' Type='${office}/officeDocument' Target='/custom/book.xml'/></Relationships>".to_utf8() },
 		{ path: "custom/book.xml", content: "<workbook xmlns='${namespace}' xmlns:rel='${office}'><sheets><sheet name='Data' rel:id='r2'/></sheets></workbook>".to_utf8() },
 		{ path: "custom/_rels/book.xml.rels", content: "<Relationships xmlns='${relationships}'><Relationship Id='r2' Type='${office}/worksheet' Target='../separate/./data.xml'/></Relationships>".to_utf8() },
-		{ path: "separate/data.xml", content: "<s:worksheet xmlns:s='${namespace}'><s:sheetData>${body}</s:sheetData></s:worksheet>".to_utf8() },
+		{ path: "separate/data.xml", content: "<s:worksheet xmlns:s='${namespace}'>${body}</s:worksheet>".to_utf8() },
 	]
 	workbook = Reader.open_with(Zip.create(parts, Fastest) ? |_| MissingWorkbook, limits)?
 	sheet = workbook.sheets().first() ? |_| UnknownSheet("")
@@ -892,5 +938,12 @@ expect {
 	test_sheet("<s:row r='1_000'/>") == row_error
 		and test_sheet("<s:row><s:c s='0x10'/></s:row>") == style_error
 		and test_sheet("<s:row><s:c t='s'><s:v>0_0</s:v></s:c></s:row>") == index_error
-		and ["1_000", "0x1.0p+0", "NaN", "INF", "1e999", "1e+"].all(|number| test_sheet("<s:row><s:c><s:v>${number}</s:v></s:c></s:row>") == value_error)
+		and ["1_000", "0x1.0p+0", "NaN", "INF", "1e999", "1e+", "\u(00A0)1"].all(|number| test_sheet("<s:row><s:c><s:v>${number}</s:v></s:c></s:row>") == value_error)
+}
+
+## An empty sheetData is a valid grid. A missing or duplicate grid is malformed.
+expect {
+	test_worksheet("<s:sheetData/>", {}) == Ok([])
+		and test_worksheet("<s:row/>", {}) == Err(InvalidContainer({ path: "separate/data.xml", name: "sheetData", reason: Missing }))
+		and test_worksheet("<s:sheetData><s:row/></s:sheetData><s:sheetData/>", {}) == Err(InvalidContainer({ path: "separate/data.xml", name: "sheetData", reason: Duplicate }))
 }
