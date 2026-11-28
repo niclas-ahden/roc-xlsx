@@ -52,7 +52,7 @@ Archive :: {
 			if entry.path.count_utf8_bytes() > 65_535 {
 				return Err(InvalidArchive(EntryNameTooLong(entry.path)))
 			}
-			key = ascii_lowercase(entry.path)
+			key = Archive.ascii_lowercase(entry.path)
 			if $index.contains(key) {
 				return Err(DuplicatePart(entry.path))
 			}
@@ -120,12 +120,24 @@ Archive :: {
 			Ok(archive) => archive
 			Err(_) => crash "roc-xlsx bug: the archive paths are constants, yet roc-zip refused one"
 		}
+
+	## Fold ASCII letters to lowercase, as OPC compares part names and
+	## Excel compares sheet names.
+	ascii_lowercase : Str -> Str
+	ascii_lowercase = |text| {
+		bytes = text.to_utf8()
+		if bytes.any(|b| b >= 'A' and b <= 'Z') {
+			Str.from_utf8_lossy(bytes.map(|b| if (b >= 'A' and b <= 'Z') b + 32 else b))
+		} else {
+			text
+		}
+	}
 }
 
 lookup : Archive, Str -> Try(Zip.Entry, [MissingPart(Str)])
 lookup = |archive, name| {
 	missing = MissingPart(name)
-	at = archive.index.get(ascii_lowercase(name)) ? |_| missing
+	at = archive.index.get(Archive.ascii_lowercase(name)) ? |_| missing
 	archive.entries.get(at).map_err(|_| missing)
 }
 
@@ -144,17 +156,6 @@ problem = |error|
 		EntryTooLarge({ path, .. }) => SizeMismatch(path)
 		CrcMismatch({ path, .. }) => ChecksumMismatch(path)
 	}
-
-## OPC compares part names using ASCII case-insensitivity.
-ascii_lowercase : Str -> Str
-ascii_lowercase = |text| {
-	bytes = text.to_utf8()
-	if bytes.any(|b| b >= 'A' and b <= 'Z') {
-		Str.from_utf8_lossy(bytes.map(|b| if (b >= 'A' and b <= 'Z') b + 32 else b))
-	} else {
-		text
-	}
-}
 
 ## The content types part is found whatever its case, and repacking keeps every part.
 expect {

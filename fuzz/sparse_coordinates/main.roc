@@ -45,6 +45,7 @@ read_grid = |sheet_data| {
 		Ok(rows) => Read(rows.map(|row| { row: row.number, cells: row.cells.map(|cell| { column: cell.column, reference: Xlsx.cell_reference({ row: row.number, column: cell.column }) }) }))
 		Err(Rows(InvalidRow({ number, .. }))) => Fails(Row(number))
 		Err(Rows(InvalidCell({ reference, reason: Reference, .. }))) => Fails(Cell(reference))
+		Err(Rows(InvalidCell({ reference, reason: Order, .. }))) => Fails(Cell(reference))
 		Err(other) => Unexpected(Str.inspect(other))
 	}
 }
@@ -209,12 +210,10 @@ workbook_bytes = |grid| {
 
 World : { tokens : List(Token), actual : Result }
 
-## Whether the reader enforces the order ECMA-376 requires. It does not: it
-## reads rows and cells in file order whatever their numbers, so the target
-## compares it with the `AsRead` model. The `Strict` search below shows the
-## shortest grid where the two part.
+## The reader enforces the order ECMA-376 requires: rows and the cells of
+## a row strictly increase.
 reader_order : Order
-reader_order = AsRead
+reader_order = Strict
 
 machine : Order, (World -> List(Token)) -> Model.Machine(World, Token)
 machine = |order, actions| {
@@ -290,23 +289,20 @@ is_read = |result|
 
 ## Every grid of up to four elements in the small world reads as predicted.
 expect {
-	Model.check(machine(AsRead, small_world(AsRead)), { depth: 6 }) == { verdict: Holds(Exhausted), states: 16_579, depth: 5 }
-}
-
-## The reader does not enforce row order. The shortest grid where it and the
-## strict model part is `<row/><row r='1'/>`, which reads as row 1 twice.
-expect {
 	search = Model.check(machine(Strict, small_world(Strict)), { depth: 6 })
-	search.verdict == Violated({ rule: "the reader returns the predicted coordinates or error", trace: [Row(Omitted), Row(Given(1))] })
+	search.verdict == Holds(Exhausted)
 }
 
-## Nor column order: `<row r='1'><c r='B1'/><c r='A1'/><c/></row>` reads as
-## columns B, A and B again, where the strict model fails at A1.
+## A row that repeats or goes back fails at that row, and a cell that goes
+## back fails at that cell, where reading in file order would not.
 expect {
-	tokens = [Row(Given(1)), Cell(Given({ column: 2, row: 1 })), Cell(Given({ column: 1, row: 1 })), Cell(Omitted)]
-	read_grid(sheet_data(tokens)) == expected(AsRead, tokens)
-		and expected(AsRead, tokens) == Read([{ row: 1, cells: [{ column: 2, reference: "B1" }, { column: 1, reference: "A1" }, { column: 2, reference: "B1" }] }])
-		and expected(Strict, tokens) == Fails(Cell("A1"))
+	repeated = [Row(Omitted), Row(Given(1))]
+	backwards = [Row(Given(1)), Cell(Given({ column: 2, row: 1 })), Cell(Given({ column: 1, row: 1 })), Cell(Omitted)]
+	read_grid(sheet_data(repeated)) == Fails(Row("1"))
+		and expected(Strict, repeated) == Fails(Row("1"))
+		and expected(AsRead, repeated) != expected(Strict, repeated)
+		and read_grid(sheet_data(backwards)) == Fails(Cell("A1"))
+		and expected(Strict, backwards) == Fails(Cell("A1"))
 }
 
 # ── The fuzz target. ─────────────────────────────────────────────────────

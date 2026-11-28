@@ -109,7 +109,7 @@ sheet_names = |workbook| workbook.sheets().map(|sheet| sheet.name())
 # ── Checks through roc-zip. ──────────────────────────────────────────────
 
 # Every entry, in order, with the same name, method, CRC, sizes, stored
-# bytes and inflated content.
+# bytes, and inflated content or inflation failure.
 same_entries : List(U8), List(U8) -> Bool
 same_entries = |before, after|
 	match (Zip.entries(before), Zip.entries(after)) {
@@ -127,10 +127,9 @@ same_entry = |before, a, after, b|
 		and a.compressed_size == b.compressed_size
 		and a.uncompressed_size == b.uncompressed_size
 		and stored(before, a) == stored(after, b)
-		and match (Zip.extract_entry(before, a, {}), Zip.extract_entry(after, b, {})) {
-			(Ok(x), Ok(y)) => x == y
-			_ => Bool.False
-		}
+		# Opening reads only the parts it needs, so a corrupt payload elsewhere
+		# is copied as it is and fails to inflate the same way afterwards.
+		and Zip.extract_entry(before, a, {}) == Zip.extract_entry(after, b, {})
 
 stored : List(U8), Zip.Entry -> List(U8)
 stored = |bytes, entry| bytes.sublist({ start: entry.data_offset, len: entry.compressed_size })

@@ -128,7 +128,7 @@ Xlsx :: [].{
 		InvalidRelationship({ part : Str, problem : [MissingId, MissingType(Str), MissingTarget(Str)] }),
 		DuplicateRelationship({ part : Str, id : Str }),
 		DuplicateRelationshipType({ part : Str, kind : Str }),
-		InvalidSheet({ part : Str, problem : [MissingName, MissingRelationshipId(Str), InvalidState({ name : Str, state : Str })] }),
+		InvalidSheet({ part : Str, problem : [MissingName, DuplicateName(Str), MissingRelationshipId(Str), InvalidState({ name : Str, state : Str })] }),
 	]
 
 	## Why a worksheet's rows cannot be read. A reference or row number is
@@ -141,8 +141,8 @@ Xlsx :: [].{
 		UnexpectedRoot({ part : Str, expected : Str }),
 		InvalidContainer({ part : Str, name : Str, reason : [Missing, Duplicate] }),
 		UnsupportedWorksheetMarkup({ part : Str, container : [Worksheet, SheetData, Row(U32), Cell(Str)] }),
-		InvalidRow({ part : Str, number : Str }),
-		InvalidCell({ part : Str, reference : Str, reason : [Reference, Style, Value, Type, SharedStringIndex, Formula] }),
+		InvalidRow({ part : Str, number : Str, reason : [Number, Order] }),
+		InvalidCell({ part : Str, reference : Str, reason : [Reference, Order, Style, Value, Type, SharedStringIndex, Formula] }),
 	]
 
 	## The limit in [Limits] that a part or the package exceeded.
@@ -176,11 +176,12 @@ Xlsx :: [].{
 		sheets : Workbook -> List(Sheet)
 		sheets = |workbook| workbook.worksheets.map_with_index(|entry, index| { workbook, index, entry })
 
-		## The worksheet with exactly this name. Excel itself compares sheet
-		## names without regard to case, but a workbook stores one spelling.
+		## The worksheet with this name. Names are compared as Excel compares
+		## them, without regard to case; ASCII letters are folded.
 		sheet : Workbook, Str -> Try(Sheet, [SheetNotFound(Str)])
 		sheet = |workbook, name| {
-			index = workbook.worksheets.find_first_index(|entry| entry.name == name) ? |_| SheetNotFound(name)
+			key = Archive.ascii_lowercase(name)
+			index = workbook.worksheets.find_first_index(|entry| Archive.ascii_lowercase(entry.name) == key) ? |_| SheetNotFound(name)
 			entry = workbook.worksheets.get(index) ? |_| SheetNotFound(name)
 			Ok({ workbook, index, entry })
 		}
@@ -350,20 +351,33 @@ open_parts = |bytes, limits| {
 	workbook_part = read_part(source, limits, workbook_source, MaxMetadataBytes)?
 	workbook_rels = read_part(source, limits, relationship_part(workbook_part.path), MaxMetadataBytes)?
 	relationships = read_relationships(workbook_rels, limits)?
-	worksheets = fold_elements(
+	listed = fold_elements(
 		workbook_part,
 		limits,
 		Spreadsheet,
 		["workbook", "sheets", "sheet"],
 		AnyContainers,
-		[],
-		|sheets, element| {
-			match read_sheet(workbook_part.path, relationships, source, element)? {
-				Ok(sheet) => Ok(sheets.append(sheet))
-				Err(_) => Ok(sheets)
+		{ sheets: [], names: Set.empty() },
+		|state, element| {
+			read = read_sheet(workbook_part.path, relationships, source, element)?
+			name = match read {
+				Ok(sheet) => sheet.name
+				Err(NotWorksheet(other)) => other
+			}
+			# Every kind of sheet shares one namespace of names, compared
+			# as Excel compares them, without regard to case.
+			key = Archive.ascii_lowercase(name)
+			if state.names.contains(key) {
+				return Err(InvalidSheet({ part: workbook_part.path, problem: DuplicateName(name) }))
+			}
+			names = state.names.insert(key)
+			match read {
+				Ok(sheet) => Ok({ sheets: state.sheets.append(sheet), names })
+				Err(_) => Ok({ sheets: state.sheets, names })
 			}
 		},
 	)?
+	worksheets = listed.sheets
 	date_system = fold_elements(
 		workbook_part,
 		limits,
@@ -507,11 +521,11 @@ Failure : [
 	InvalidRelationship({ part : Str, problem : [MissingId, MissingType(Str), MissingTarget(Str)] }),
 	DuplicateRelationship({ part : Str, id : Str }),
 	DuplicateRelationshipType({ part : Str, kind : Str }),
-	InvalidSheet({ part : Str, problem : [MissingName, MissingRelationshipId(Str), InvalidState({ name : Str, state : Str })] }),
+	InvalidSheet({ part : Str, problem : [MissingName, DuplicateName(Str), MissingRelationshipId(Str), InvalidState({ name : Str, state : Str })] }),
 	InvalidContainer({ part : Str, name : Str, reason : [Missing, Duplicate] }),
 	UnsupportedWorksheetMarkup({ part : Str, container : [Worksheet, SheetData, Row(U32), Cell(Str)] }),
-	InvalidRow({ part : Str, number : Str }),
-	InvalidCell({ part : Str, reference : Str, reason : [Reference, Style, Value, Type, SharedStringIndex, Formula] }),
+	InvalidRow({ part : Str, number : Str, reason : [Number, Order] }),
+	InvalidCell({ part : Str, reference : Str, reason : [Reference, Order, Style, Value, Type, SharedStringIndex, Formula] }),
 ]
 
 # Metadata is walked without worksheet containers and has no rows or cells.
@@ -696,14 +710,14 @@ expect {
 		and ["http:q.xml", "//xl/q.xml", "sheets//q.xml", "sheets/.", "sheets/x/..", "../../q.xml"].all(rejects)
 }
 
-read_sheet : Str, Dict(Str, Relationship), Archive, ElementData -> Try(Try(SheetEntry, [NotWorksheet]), Failure)
+read_sheet : Str, Dict(Str, Relationship), Archive, ElementData -> Try(Try(SheetEntry, [NotWorksheet(Str)]), Failure)
 read_sheet = |path, relationships, source, element| {
 	raw_name = attribute(element.attributes, "name") ? |_| InvalidSheet({ part: path, problem: MissingName })
 	name = decode_xstring(raw_name)
 	rel_attr = element.attributes.find_first(|item| item.name.local == "id" and (item.name.namespace == Uri(office_rel_ns) or item.name.namespace == Uri(strict_office_rel_ns))) ? |_| InvalidSheet({ part: path, problem: MissingRelationshipId(name) })
 	rel = relationships.get(rel_attr.value) ? |_| MissingRelationship({ part: path, id: rel_attr.value })
 	if !is_relationship_type(rel, "worksheet") {
-		return Ok(Err(NotWorksheet))
+		return Ok(Err(NotWorksheet(name)))
 	}
 	resolved = resolve_target(path, rel)?
 	part = source.part_name(resolved)?
@@ -886,15 +900,19 @@ read_row : Str, List(Str), U32, ElementData -> Try(Xlsx.Row, Failure)
 read_row = |path, strings, previous, row| {
 	number = match attribute(row.attributes, "r") {
 		Ok(raw) => {
-			parsed = xml_index(raw, U32.from_str) ? |_| InvalidRow({ part: path, number: raw })
+			parsed = xml_index(raw, U32.from_str) ? |_| InvalidRow({ part: path, number: raw, reason: Number })
 			if parsed == 0 or parsed > Coordinate.max_row {
-				return Err(InvalidRow({ part: path, number: raw }))
+				return Err(InvalidRow({ part: path, number: raw, reason: Number }))
+			}
+			# Rows are sorted and each is listed once (ECMA-376 Part 1, 18.3.1.73).
+			if parsed <= previous {
+				return Err(InvalidRow({ part: path, number: raw, reason: Order }))
 			}
 			parsed
 		}
 		Err(_) => {
 			if previous == Coordinate.max_row {
-				return Err(InvalidRow({ part: path, number: (previous.to_u64() + 1).to_str() }))
+				return Err(InvalidRow({ part: path, number: (previous.to_u64() + 1).to_str(), reason: Number }))
 			}
 			previous + 1
 		}
@@ -923,6 +941,10 @@ read_cell = |path, strings, row, previous, element| {
 			coordinate = Coordinate.parse(address) ? |_| InvalidCell({ part: path, reference: address, reason: Reference })
 			if coordinate.row != row {
 				return Err(InvalidCell({ part: path, reference: address, reason: Reference }))
+			}
+			# Cells within a row are sorted by column and listed once.
+			if coordinate.column <= previous {
+				return Err(InvalidCell({ part: path, reference: address, reason: Order }))
 			}
 			{ reference: address, column: coordinate.column }
 		}
@@ -1421,7 +1443,17 @@ expect Xlsx.cell_reference({ row: 7, column: 2 }) == "B7" and Xlsx.cell_referenc
 expect test_sheet("<s:row r='7'><s:c r='XFD7'/><s:c/></s:row>") == Err(InvalidCell({ part: "separate/data.xml", reference: "XFE7", reason: Reference }))
 
 ## An implicit row after the last is located by the number it would have had.
-expect test_sheet("<s:row r='1048576'/><s:row/>") == Err(InvalidRow({ part: "separate/data.xml", number: "1048577" }))
+expect test_sheet("<s:row r='1048576'/><s:row/>") == Err(InvalidRow({ part: "separate/data.xml", number: "1048577", reason: Number }))
+
+## Rows are in increasing order, and so are the cells of a row.
+expect {
+	part = "separate/data.xml"
+	test_sheet("<s:row/><s:row r='1'/>") == Err(InvalidRow({ part, number: "1", reason: Order }))
+		and test_sheet("<s:row r='3'/><s:row r='2'/>") == Err(InvalidRow({ part, number: "2", reason: Order }))
+		and test_sheet("<s:row><s:c r='B1'/><s:c r='A1'/></s:row>") == Err(InvalidCell({ part, reference: "A1", reason: Order }))
+		and test_sheet("<s:row><s:c/><s:c r='A1'/></s:row>") == Err(InvalidCell({ part, reference: "A1", reason: Order }))
+		and test_sheet("<s:row r='2'/><s:row><s:c r='C3'/><s:c/></s:row>").is_ok()
+}
 
 # A package whose workbook part lists the given sheets, each a worksheet.
 test_open : Str, Str -> Try(Xlsx.Workbook, Xlsx.OpenError)
@@ -1449,6 +1481,7 @@ expect {
 		and opened("", "<Relationship Type='t' Target='x'/>") == invalid_rel(MissingId)
 		and opened("", "<Relationship Id='x' Target='x'/>") == invalid_rel(MissingType("x"))
 		and opened("", "<Relationship Id='x' Type='t'/>") == invalid_rel(MissingTarget("x"))
+		and opened("<sheet name='A' r:id='s'/><sheet name='a' r:id='s'/>", "") == invalid_sheet(DuplicateName("a"))
 		and opened("<sheet name='A' r:id='s'/>", "") == Ok({})
 }
 
@@ -1524,7 +1557,7 @@ expect {
 
 ## Spreadsheet integers and numeric cell values do not accept Roc's literal syntax or non-finite doubles.
 expect {
-	row_error = Err(InvalidRow({ part: "separate/data.xml", number: "1_000" }))
+	row_error = Err(InvalidRow({ part: "separate/data.xml", number: "1_000", reason: Number }))
 	style_error = Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: Style }))
 	index_error = Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: SharedStringIndex }))
 	value_error = Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: Value }))
@@ -2047,5 +2080,5 @@ expect {
 	created = Xlsx.open(Xlsx.create({ headers: ["Name", "Count"], rows: [["élan", "10"]] }), {})?
 	saved = Xlsx.open(created.to_bytes(), {})?
 	rows = created.sheet("Sheet1")?.read_rows()?
-	rows == saved.sheet("Sheet1")?.read_rows()? and rows.len() == 2 and saved.sheet("sheet1").is_err()
+	rows == saved.sheet("sheet1")?.read_rows()? and rows.len() == 2 and saved.sheet("Sheet2").is_err()
 }
