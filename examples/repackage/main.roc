@@ -9,7 +9,7 @@ import cli.File
 import cli.OsStr
 import cli.Path
 import cli.Stderr
-import xlsx.Archive
+import xlsx.Reader
 
 main! : List(OsStr) => Try({}, _)
 main! = |args| {
@@ -20,22 +20,16 @@ main! = |args| {
 			return Err(Usage)
 		}
 	}
-	source = Archive.open(Path.read_bytes!(input)?)?
+	workbook = Reader.open(Path.read_bytes!(input)?)?
 	File.with_writer!(
 		output,
 		Truncate,
 		{},
 		|file| {
-			var $writer = Archive.writer(source)
-			while Bool.True {
-				match Archive.next($writer)? {
-					Chunk(chunk) => {
-						file.write_bytes!(chunk.bytes)?
-						$writer = chunk.writer
-					}
-					Finished(directory) => return file.write_bytes!(directory)
-				}
+			for chunk in workbook.chunks() {
+				file.write_bytes!(chunk)?
 			}
+			Ok({})
 		},
 	)
 }

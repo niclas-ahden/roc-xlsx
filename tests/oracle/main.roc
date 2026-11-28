@@ -7,7 +7,6 @@ import pf.File
 import pf.OsStr
 import pf.Path
 import pf.Stdout
-import xlsx.Archive
 import xlsx.Reader
 import xlsx.Xlsx
 
@@ -30,39 +29,27 @@ main! = |args| {
 			match OsStr.to_str_try(command) {
 				Ok("repack") => {
 					book = Reader.open(Path.read_bytes!(input)?)?
-					archive = Reader.archive(book)
-					Path.write_bytes!(output, Archive.repack(archive)?)
+					Path.write_bytes!(output, book.to_bytes())
 				}
 				Ok("repack-stream") => {
 					book = Reader.open(Path.read_bytes!(input)?)?
-					archive = Reader.archive(book)
-					stream_archive!(output, Archive.writer(archive))
+					File.with_writer!(
+						output,
+						Truncate,
+						{},
+						|file| {
+							for chunk in book.chunks() {
+								file.write_bytes!(chunk)?
+							}
+							Ok({})
+						},
+					)
 				}
 				_ => Err(InvalidOracleArguments)
 			}
 		}
 		_ => Err(InvalidOracleArguments)
 	}
-}
-
-stream_archive! = |output, initial| {
-	File.with_writer!(
-		output,
-		Truncate,
-		{},
-		|file| {
-			var $writer = initial
-			while Bool.True {
-				match Archive.next($writer)? {
-					Chunk(chunk) => {
-						file.write_bytes!(chunk.bytes)?
-						$writer = chunk.writer
-					}
-					Finished(directory) => return file.write_bytes!(directory)
-				}
-			}
-		},
-	)
 }
 
 snapshot! = |input| {

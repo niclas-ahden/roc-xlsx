@@ -45,6 +45,8 @@ Reader :: [].{
 	## Archive, relationship, XML or worksheet data that prevents a read.
 	ReadError : [
 		Archive(Zip.ExtractError),
+		EmptyEntryName,
+		EntryNameTooLong(Str),
 		TooManyEntries(U64),
 		DuplicatePart(Str),
 		MissingPart(Str),
@@ -115,11 +117,20 @@ Reader :: [].{
 		## Collect the worksheet's sparse rows in file order.
 		read_rows : Workbook, Sheet -> Try(List(Row), ReadError)
 		read_rows = |workbook, sheet| workbook.fold_rows(sheet, [], |rows, row| List.append(rows, row))
-	}
 
-	## The original package, for lossless repackaging with [Archive.repack].
-	archive : Workbook -> Archive
-	archive = |workbook| workbook.archive
+		## Save the workbook as XLSX bytes. Every part keeps its name and its
+		## compressed payload; the ZIP headers and directory are written
+		## afresh. Opening checked that each entry can be copied, so saving
+		## cannot fail.
+		to_bytes : Workbook -> List(U8)
+		to_bytes = |workbook| Archive.to_bytes(workbook.archive)
+
+		## Save the workbook one ZIP entry at a time, then the directory.
+		## Writing each chunk in order gives the bytes of [Workbook.to_bytes]
+		## without holding the whole output in memory.
+		chunks : Workbook -> Iter(List(U8))
+		chunks = |workbook| Archive.chunks(workbook.archive)
+	}
 
 	## Open workbook metadata with default limits.
 	open : List(U8) -> Try(Workbook, ReadError)
@@ -291,6 +302,8 @@ archive_error = |error|
 	match error {
 		ZipRead(problem) => Archive(problem)
 		MissingContentTypes => MissingPart("[Content_Types].xml")
+		EmptyEntryName => EmptyEntryName
+		EntryNameTooLong(name) => EntryNameTooLong(name)
 	}
 
 attribute : List(XmlNs.Attribute), Str -> Try(Str, [Missing])

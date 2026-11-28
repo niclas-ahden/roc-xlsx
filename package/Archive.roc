@@ -1,26 +1,36 @@
 ## Repackage an XLSX without interpreting or reserializing the workbook's parts.
 import zip.Zip
-import Xlsx
 
-Archive :: { bytes : List(U8), entries : List(Zip.Entry) }.{
-	OpenError : [ZipRead(Zip.ExtractError), MissingContentTypes]
-	WriteError : [ZipRead(Zip.ExtractError), ZipWrite(Zip.CreateError)]
+Archive :: { bytes : List(U8), entries : List(Zip.Entry), copies : List(Zip.Compressed) }.{
+	OpenError : [ZipRead(Zip.ExtractError), MissingContentTypes, EmptyEntryName, EntryNameTooLong(Str)]
 
 	## The state of an entry-at-a-time writer. It holds the input archive
 	## and the output ZIP directory as it grows.
 	Writer :: { source : Archive, at : U64, output : Zip.Writer }
 
-	## Index an XLSX package. This checks the ZIP directory and the presence
-	## of the OPC content types part. Use the reader to validate workbook data.
-	## Opening only reads the directory.
+	## Index an XLSX package. This checks the ZIP directory, the presence of
+	## the OPC content types part, and that every entry can be copied into a
+	## new archive, so writing one cannot fail. Use the reader to validate
+	## workbook data. Opening only reads the directory and local headers.
 	open : List(U8) -> Try(Archive, OpenError)
 	open = |bytes| {
 		index = Zip.entries(bytes) ? ZipRead
-		if index.any(|entry| is_content_types(entry.path)) {
-			Ok({ bytes, entries: index })
-		} else {
-			Err(MissingContentTypes)
+		if !index.any(|entry| is_content_types(entry.path)) {
+			return Err(MissingContentTypes)
 		}
+		var $copies = List.with_capacity(index.len())
+		for entry in index {
+			# These are the only checks the ZIP writer makes on a copied entry.
+			# The directory reader already rejects duplicate names.
+			if entry.path.is_empty() {
+				return Err(EmptyEntryName)
+			}
+			if entry.path.count_utf8_bytes() > 65_535 {
+				return Err(EntryNameTooLong(entry.path))
+			}
+			$copies = $copies.append(Zip.compressed(bytes, entry) ? ZipRead)
+		}
+		Ok({ bytes, entries: index, copies: $copies })
 	}
 
 	## List the ZIP entries in central-directory order without inflating them.
@@ -40,39 +50,45 @@ Archive :: { bytes : List(U8), entries : List(Zip.Entry) }.{
 
 	## Produce the next entry as one chunk. Write chunks in order, then
 	## write the bytes carried by `Finished` to complete the archive.
-	next : Writer -> Try([Chunk({ writer : Writer, bytes : List(U8) }), Finished(List(U8))], WriteError)
+	next : Writer -> [Chunk({ writer : Writer, bytes : List(U8) }), Finished(List(U8))]
 	next = |state| {
-		match state.source.entries.get(state.at) {
-			Ok(entry) => {
-				stored = Zip.compressed(state.source.bytes, entry) ? ZipRead
-				added = Zip.add(state.output, Copied(stored)) ? ZipWrite
-				Ok(
-					Chunk({
-						writer: { source: state.source, at: state.at + 1, output: added.writer },
-						bytes: added.chunk,
-					}),
-				)
+		match state.source.copies.get(state.at) {
+			Ok(stored) => {
+				added = match Zip.add(state.output, Copied(stored)) {
+					Ok(result) => result
+					Err(_) => crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to copy one"
+				}
+				Chunk({
+					writer: { source: state.source, at: state.at + 1, output: added.writer },
+					bytes: added.chunk,
+				})
 			}
-			Err(_) => Ok(Finished(Zip.finish(state.output)))
+			Err(_) => Finished(Zip.finish(state.output))
 		}
 	}
 
-	## Collect a repackaged workbook as one byte list. Use [Archive.next]
+	## The repackaged archive as a sequence of chunks: one per entry, then the
+	## central directory.
+	chunks : Archive -> Iter(List(U8))
+	chunks = |source|
+		Iter.custom(
+			Writing(Archive.writer(source)),
+			Ok(source.copies.len() + 1),
+			|state|
+				match state {
+					Writing(current) =>
+						match Archive.next(current) {
+							Chunk(chunk) => Ok((chunk.bytes, Writing(chunk.writer)))
+							Finished(directory) => Ok((directory, Written))
+						}
+					Written => Err(NoMore)
+				},
+		)
+
+	## Collect a repackaged workbook as one byte list. Use [Archive.chunks]
 	## to write to a sink without allocating the entire output.
-	repack : Archive -> Try(List(U8), WriteError)
-	repack = |source| {
-		var $state = Archive.writer(source)
-		var $bytes = List.with_capacity(source.bytes.len())
-		while Bool.True {
-			match Archive.next($state)? {
-				Chunk(chunk) => {
-					$bytes = List.concat($bytes, chunk.bytes)
-					$state = chunk.writer
-				}
-				Finished(directory) => return Ok(List.concat($bytes, directory))
-			}
-		}
-	}
+	to_bytes : Archive -> List(U8)
+	to_bytes = |source| Iter.fold(Archive.chunks(source), List.with_capacity(source.bytes.len()), List.concat)
 }
 
 # OPC compares logical item name prefixes using ASCII case-insensitivity.
@@ -86,15 +102,16 @@ is_content_types = |path| {
 expect {
 	bytes = Zip.create([{ path: "[content_types].XML", content: "<Types/>".to_utf8() }], None)?
 	archive = Archive.open(bytes)?
-	rewritten = Archive.repack(archive)?
-	Zip.extract(rewritten)? == Zip.extract(bytes)?
+	Zip.extract(Archive.to_bytes(archive))? == Zip.extract(bytes)?
 }
 
+## Chunks are the entries in order, then the directory.
 expect {
-	original = Xlsx.create({ headers: ["Name", "Count"], rows: [["élan", "10"]] })
-	source = Archive.open(original)?
-	repacked = Archive.repack(source)?
-	Zip.extract(original)? == Zip.extract(repacked)?
+	parts = [{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() }, { path: "a.bin", content: [1, 2, 3] }]
+	bytes = Zip.create(parts, Fastest)?
+	archive = Archive.open(bytes)?
+	chunks = List.from_iter(Archive.chunks(archive))
+	chunks.len() == 3 and Zip.extract(chunks.fold([], List.concat))? == parts
 }
 
 expect {
