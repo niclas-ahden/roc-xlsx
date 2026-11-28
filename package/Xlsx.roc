@@ -93,26 +93,37 @@ Xlsx :: [].{
 		max_xml_elements : U64 ?? 33_554_432,
 	}
 
-	## Archive, relationship, XML or worksheet data that prevents a read.
-	ReadError : [
+	## Why a workbook cannot be opened. Parts are named as the archive
+	## stores them.
+	OpenError : [
 		InvalidArchive(ArchiveProblem),
 		LimitExceeded({ limit : Limit, max : U64, at : [Package, Part(Str)] }),
 		DuplicatePart(Str),
 		MissingPart(Str),
 		InvalidPartTarget({ source : Str, target : Str }),
 		InvalidXmlEncoding(Str),
-		XmlRead({ path : Str, error : XmlNs.ReadError }),
-		UnexpectedRoot({ path : Str, expected : Str }),
-		InvalidContainer({ path : Str, name : Str, reason : [Missing, Duplicate] }),
-		UnsupportedWorksheetMarkup({ path : Str, container : [Worksheet, SheetData, Row(U32), Cell(Str)] }),
+		InvalidXml({ part : Str, line : U64, column : U64, problem : Str }),
+		UnexpectedRoot({ part : Str, expected : Str }),
 		MissingWorkbook,
-		MissingRelationship({ path : Str, id : Str }),
-		InvalidRelationship({ path : Str, id : Str }),
-		DuplicateRelationship({ path : Str, id : Str }),
-		DuplicateRelationshipType({ path : Str, kind : Str }),
-		InvalidSheet({ path : Str, name : Str }),
-		InvalidRow({ path : Str, number : Str }),
-		InvalidCell({ path : Str, reference : Str, reason : [Reference, Style, Value, Type, SharedStringIndex, Formula] }),
+		MissingRelationship({ part : Str, id : Str }),
+		InvalidRelationship({ part : Str, problem : [MissingId, MissingType(Str), MissingTarget(Str)] }),
+		DuplicateRelationship({ part : Str, id : Str }),
+		DuplicateRelationshipType({ part : Str, kind : Str }),
+		InvalidSheet({ part : Str, problem : [MissingName, MissingRelationshipId(Str), InvalidState({ name : Str, state : Str })] }),
+	]
+
+	## Why a worksheet's rows cannot be read. A reference or row number is
+	## as written, or the one an omitted reference would have had.
+	RowsError : [
+		InvalidArchive(ArchiveProblem),
+		LimitExceeded({ limit : Limit, max : U64, at : [Package, Part(Str)] }),
+		InvalidXmlEncoding(Str),
+		InvalidXml({ part : Str, line : U64, column : U64, problem : Str }),
+		UnexpectedRoot({ part : Str, expected : Str }),
+		InvalidContainer({ part : Str, name : Str, reason : [Missing, Duplicate] }),
+		UnsupportedWorksheetMarkup({ part : Str, container : [Worksheet, SheetData, Row(U32), Cell(Str)] }),
+		InvalidRow({ part : Str, number : Str }),
+		InvalidCell({ part : Str, reference : Str, reason : [Reference, Style, Value, Type, SharedStringIndex, Formula] }),
 	]
 
 	## The limit in [Limits] that a part or the package exceeded.
@@ -203,7 +214,7 @@ Xlsx :: [].{
 		## branches. Strings may share the sheet's inflated buffer. Call
 		## `Str.release_excess_capacity` on an individual string to keep it
 		## without retaining that buffer.
-		rows : Sheet -> Iter(Try(Row, ReadError))
+		rows : Sheet -> Iter(Try(Row, RowsError))
 		rows = |sheet| {
 			workbook = sheet.workbook
 			Iter.custom(
@@ -216,9 +227,9 @@ Xlsx :: [].{
 								Ok(part) =>
 									match walker(part, workbook.limits, Spreadsheet, ["worksheet", "sheetData", "row"], WorksheetGrid) {
 										Ok(start) => next_row(workbook.strings, start, 0)
-										Err(error) => Ok((Err(error), Ended))
+										Err(failure) => Ok((Err(rows_error(failure)), Ended))
 									}
-								Err(error) => Ok((Err(error), Ended))
+								Err(failure) => Ok((Err(rows_error(failure)), Ended))
 							}
 						Reading({ walker: current, previous }) => next_row(workbook.strings, current, previous)
 						Ended => Err(NoMore)
@@ -227,7 +238,7 @@ Xlsx :: [].{
 		}
 
 		## Collect the worksheet's rows, stopping at the first failure.
-		read_rows : Sheet -> Try(List(Row), ReadError)
+		read_rows : Sheet -> Try(List(Row), RowsError)
 		read_rows = |sheet| {
 			var $rows = []
 			for result in sheet.rows() {
@@ -244,55 +255,12 @@ Xlsx :: [].{
 	## ```roc
 	## workbook = Xlsx.open(bytes, { max_worksheet_bytes: 64 * 1_048_576 })?
 	## ```
-	open : List(U8), Limits -> Try(Workbook, ReadError)
-	open = |bytes, limits| {
-		source = Archive.open(bytes, limits.max_entries) ? |error| open_error(error, limits)
-		root = read_part(source, limits, "_rels/.rels", MaxMetadataBytes)?
-		root_relationships = read_relationships(root, limits)?
-		workbook_rel = relation_by_type(root.path, root_relationships, "officeDocument")?
-		workbook_source = match workbook_rel {
-			Ok(rel) => resolve_target("", rel)?
-			Err(_) => return Err(MissingWorkbook)
+	open : List(U8), Limits -> Try(Workbook, OpenError)
+	open = |bytes, limits|
+		match open_parts(bytes, limits) {
+			Ok({ archive, worksheets, strings, date_system }) => Ok({ archive, worksheets, strings, limits, date_system })
+			Err(failure) => Err(open_error(failure))
 		}
-		workbook_part = read_part(source, limits, workbook_source, MaxMetadataBytes)?
-		workbook_rels = read_part(source, limits, relationship_part(workbook_part.path), MaxMetadataBytes)?
-		relationships = read_relationships(workbook_rels, limits)?
-		worksheets = fold_elements(
-			workbook_part,
-			limits,
-			Spreadsheet,
-			["workbook", "sheets", "sheet"],
-			AnyContainers,
-			[],
-			|sheets, element| {
-				match read_sheet(workbook_part.path, relationships, source, element)? {
-					Ok(sheet) => Ok(sheets.append(sheet))
-					Err(_) => Ok(sheets)
-				}
-			},
-		)?
-		date_system = fold_elements(
-			workbook_part,
-			limits,
-			Spreadsheet,
-			["workbook", "workbookPr"],
-			AnyContainers,
-			Date1900,
-			|_, element| {
-				date1904 = trim_xml_space(attribute(element.attributes, "date1904") ?? "0")
-				Ok(if (date1904 == "true" or date1904 == "1") Date1904 else Date1900)
-			},
-		)?
-		strings = match relation_by_type(workbook_rels.path, relationships, "sharedStrings")? {
-			Ok(rel) => {
-				path = resolve_target(workbook_part.path, rel)?
-				part = read_part(source, limits, path, MaxSharedStringsBytes)?
-				read_shared_strings(part, limits)?
-			}
-			Err(_) => []
-		}
-		Ok({ archive: source, worksheets, strings, limits, date_system })
-	}
 
 	## The A1 name of a one-based row and column: row 7 of column 2 is `B7`.
 	cell_reference : { row : U32, column : U32 } -> Str
@@ -350,6 +318,57 @@ SheetEntry : { name : Str, part : Str, visibility : [Visible, Hidden, VeryHidden
 
 Part : { path : Str, text : Str }
 
+open_parts : List(U8), Xlsx.Limits -> Try({ archive : Archive, worksheets : List(SheetEntry), strings : List(Str), date_system : [Date1900, Date1904] }, Failure)
+open_parts = |bytes, limits| {
+	source = Archive.open(bytes, limits.max_entries) ? |error| archive_failure(error, limits)
+	root = read_part(source, limits, "_rels/.rels", MaxMetadataBytes)?
+	root_relationships = read_relationships(root, limits)?
+	workbook_rel = relation_by_type(root.path, root_relationships, "officeDocument")?
+	workbook_source = match workbook_rel {
+		Ok(rel) => resolve_target("", rel)?
+		Err(_) => return Err(MissingWorkbook)
+	}
+	workbook_part = read_part(source, limits, workbook_source, MaxMetadataBytes)?
+	workbook_rels = read_part(source, limits, relationship_part(workbook_part.path), MaxMetadataBytes)?
+	relationships = read_relationships(workbook_rels, limits)?
+	worksheets = fold_elements(
+		workbook_part,
+		limits,
+		Spreadsheet,
+		["workbook", "sheets", "sheet"],
+		AnyContainers,
+		[],
+		|sheets, element| {
+			match read_sheet(workbook_part.path, relationships, source, element)? {
+				Ok(sheet) => Ok(sheets.append(sheet))
+				Err(_) => Ok(sheets)
+			}
+		},
+	)?
+	date_system = fold_elements(
+		workbook_part,
+		limits,
+		Spreadsheet,
+		["workbook", "workbookPr"],
+		AnyContainers,
+		Date1900,
+		|_, element| {
+			date1904 = trim_xml_space(attribute(element.attributes, "date1904") ?? "0")
+			Ok(if (date1904 == "true" or date1904 == "1") Date1904 else Date1900)
+		},
+	)?
+	strings = match relation_by_type(workbook_rels.path, relationships, "sharedStrings")? {
+		Ok(rel) => {
+			path = resolve_target(workbook_part.path, rel)?
+			part = read_part(source, limits, path, MaxSharedStringsBytes)?
+			read_shared_strings(part, limits)?
+		}
+		Err(_) => []
+	}
+	Ok({ archive: source, worksheets, strings, date_system })
+}
+
+
 Relationship : { kind : Str, target : Str, mode : Str }
 
 NamespaceFamily : [Spreadsheet, Relationships]
@@ -379,7 +398,7 @@ in_family = |name, family|
 is_sheet_name : XmlNs.Name, Str -> Bool
 is_sheet_name = |name, local| name.local == local and in_family(name, Spreadsheet)
 
-read_part : Archive, Xlsx.Limits, Str, [MaxMetadataBytes, MaxWorksheetBytes, MaxSharedStringsBytes] -> Try(Part, Xlsx.ReadError)
+read_part : Archive, Xlsx.Limits, Str, [MaxMetadataBytes, MaxWorksheetBytes, MaxSharedStringsBytes] -> Try(Part, Failure)
 read_part = |source, limits, requested, which| {
 	{ limit, max } = match which {
 		MaxMetadataBytes => { limit: MaxMetadataBytes, max: limits.max_metadata_bytes }
@@ -444,13 +463,103 @@ decode_utf16 = |bytes, endian| {
 	Ok(Str.from_utf8_lossy($out))
 }
 
-open_error : Archive.OpenError, Xlsx.Limits -> Xlsx.ReadError
-open_error = |error, limits|
+archive_failure : Archive.OpenError, Xlsx.Limits -> Failure
+archive_failure = |error, limits|
 	match error {
 		InvalidArchive(problem) => InvalidArchive(problem)
 		TooManyEntries => LimitExceeded({ limit: MaxEntries, max: limits.max_entries, at: Package })
 		DuplicatePart(name) => DuplicatePart(name)
 		MissingPart(name) => MissingPart(name)
+	}
+
+# Everything a read can report. Opening and reading rows each report the
+# part of it their own path can produce.
+Failure : [
+	InvalidArchive(Xlsx.ArchiveProblem),
+	LimitExceeded({ limit : Xlsx.Limit, max : U64, at : [Package, Part(Str)] }),
+	DuplicatePart(Str),
+	MissingPart(Str),
+	InvalidPartTarget({ source : Str, target : Str }),
+	InvalidXmlEncoding(Str),
+	InvalidXml({ part : Str, line : U64, column : U64, problem : Str }),
+	UnexpectedRoot({ part : Str, expected : Str }),
+	MissingWorkbook,
+	MissingRelationship({ part : Str, id : Str }),
+	InvalidRelationship({ part : Str, problem : [MissingId, MissingType(Str), MissingTarget(Str)] }),
+	DuplicateRelationship({ part : Str, id : Str }),
+	DuplicateRelationshipType({ part : Str, kind : Str }),
+	InvalidSheet({ part : Str, problem : [MissingName, MissingRelationshipId(Str), InvalidState({ name : Str, state : Str })] }),
+	InvalidContainer({ part : Str, name : Str, reason : [Missing, Duplicate] }),
+	UnsupportedWorksheetMarkup({ part : Str, container : [Worksheet, SheetData, Row(U32), Cell(Str)] }),
+	InvalidRow({ part : Str, number : Str }),
+	InvalidCell({ part : Str, reference : Str, reason : [Reference, Style, Value, Type, SharedStringIndex, Formula] }),
+]
+
+# Metadata is walked without worksheet containers and has no rows or cells.
+open_error : Failure -> Xlsx.OpenError
+open_error = |failure|
+	match failure {
+		InvalidArchive(problem) => InvalidArchive(problem)
+		LimitExceeded(exceeded) => LimitExceeded(exceeded)
+		DuplicatePart(name) => DuplicatePart(name)
+		MissingPart(name) => MissingPart(name)
+		InvalidPartTarget(target) => InvalidPartTarget(target)
+		InvalidXmlEncoding(part) => InvalidXmlEncoding(part)
+		InvalidXml(problem) => InvalidXml(problem)
+		UnexpectedRoot(root) => UnexpectedRoot(root)
+		MissingWorkbook => MissingWorkbook
+		MissingRelationship(rel) => MissingRelationship(rel)
+		InvalidRelationship(rel) => InvalidRelationship(rel)
+		DuplicateRelationship(rel) => DuplicateRelationship(rel)
+		DuplicateRelationshipType(rel) => DuplicateRelationshipType(rel)
+		InvalidSheet(sheet) => InvalidSheet(sheet)
+		InvalidContainer(_) | UnsupportedWorksheetMarkup(_) | InvalidRow(_) | InvalidCell(_) =>
+			crash "roc-xlsx bug: reading workbook metadata reported a worksheet error"
+	}
+
+# A worksheet part was found when the workbook was opened, and reading it
+# resolves no relationships.
+rows_error : Failure -> Xlsx.RowsError
+rows_error = |failure|
+	match failure {
+		InvalidArchive(problem) => InvalidArchive(problem)
+		LimitExceeded(exceeded) => LimitExceeded(exceeded)
+		InvalidXmlEncoding(part) => InvalidXmlEncoding(part)
+		InvalidXml(problem) => InvalidXml(problem)
+		UnexpectedRoot(root) => UnexpectedRoot(root)
+		InvalidContainer(container) => InvalidContainer(container)
+		UnsupportedWorksheetMarkup(markup) => UnsupportedWorksheetMarkup(markup)
+		InvalidRow(row) => InvalidRow(row)
+		InvalidCell(cell) => InvalidCell(cell)
+		DuplicatePart(_) | MissingPart(_) | InvalidPartTarget(_) | MissingWorkbook | MissingRelationship(_) | InvalidRelationship(_) | DuplicateRelationship(_) | DuplicateRelationshipType(_) | InvalidSheet(_) =>
+			crash "roc-xlsx bug: reading worksheet rows reported a metadata error"
+	}
+
+# XML reader failures, located in the part being read.
+xml_failure : Str, XmlNs.ReadError -> Failure
+xml_failure = |part, error|
+	match error {
+		InvalidXml({ line, column, message }) => InvalidXml({ part, line, column, problem: message })
+		InvalidNamespace({ problem, line, column }) => InvalidXml({ part, line, column, problem: namespace_message(problem) })
+		LimitExceeded({ limit, max, .. }) => {
+			which = match limit {
+				Depth => MaxXmlDepth
+				Elements => MaxXmlElements
+				Attributes => MaxXmlAttributes
+			}
+			LimitExceeded({ limit: which, max, at: Part(part) })
+		}
+	}
+
+namespace_message : XmlNs.Problem -> Str
+namespace_message = |problem|
+	match problem {
+		UndeclaredPrefix(prefix) => "undeclared namespace prefix ${prefix}"
+		ReservedPrefix(prefix) => "reserved namespace prefix ${prefix}"
+		ReservedNamespace(uri) => "reserved namespace ${uri}"
+		EmptyNamespace(prefix) => "empty namespace for prefix ${prefix}"
+		NotAQName(name) => "not a qualified name: ${name}"
+		DuplicateAttribute(name) => "duplicate attribute ${name.local}"
 	}
 
 attribute : List(XmlNs.Attribute), Str -> Try(Str, [Missing])
@@ -459,7 +568,7 @@ attribute = |attributes, local| {
 	Ok(found.value)
 }
 
-read_relationships : Part, Xlsx.Limits -> Try(Dict(Str, Relationship), Xlsx.ReadError)
+read_relationships : Part, Xlsx.Limits -> Try(Dict(Str, Relationship), Failure)
 read_relationships = |part, limits|
 	fold_elements(
 		part,
@@ -469,12 +578,12 @@ read_relationships = |part, limits|
 		AnyContainers,
 		Dict.with_capacity(8),
 		|relationships, element| {
-			id = attribute(element.attributes, "Id") ? |_| InvalidRelationship({ path: part.path, id: "" })
-			kind = attribute(element.attributes, "Type") ? |_| InvalidRelationship({ path: part.path, id })
-			target = attribute(element.attributes, "Target") ? |_| InvalidRelationship({ path: part.path, id })
+			id = attribute(element.attributes, "Id") ? |_| InvalidRelationship({ part: part.path, problem: MissingId })
+			kind = attribute(element.attributes, "Type") ? |_| InvalidRelationship({ part: part.path, problem: MissingType(id) })
+			target = attribute(element.attributes, "Target") ? |_| InvalidRelationship({ part: part.path, problem: MissingTarget(id) })
 			mode = attribute(element.attributes, "TargetMode") ?? "Internal"
 			if relationships.contains(id) {
-				return Err(DuplicateRelationship({ path: part.path, id }))
+				return Err(DuplicateRelationship({ part: part.path, id }))
 			}
 			Ok(relationships.insert(id, { kind, target, mode }))
 		},
@@ -484,13 +593,13 @@ is_relationship_type : Relationship, Str -> Bool
 is_relationship_type = |rel, local|
 	rel.kind == "${office_rel_ns}/${local}" or rel.kind == "${strict_office_rel_ns}/${local}"
 
-relation_by_type : Str, Dict(Str, Relationship), Str -> Try(Try(Relationship, [Missing]), Xlsx.ReadError)
+relation_by_type : Str, Dict(Str, Relationship), Str -> Try(Try(Relationship, [Missing]), Failure)
 relation_by_type = |path, relationships, kind| {
 	var $found = Err(Missing)
 	for rel in relationships.values() {
 		if is_relationship_type(rel, kind) {
 			if $found.is_ok() {
-				return Err(DuplicateRelationshipType({ path, kind }))
+				return Err(DuplicateRelationshipType({ part: path, kind }))
 			}
 			$found = Ok(rel)
 		}
@@ -512,7 +621,7 @@ relationship_part = |source| {
 	"${directory}_rels/${file}.rels"
 }
 
-resolve_target : Str, Relationship -> Try(Str, Xlsx.ReadError)
+resolve_target : Str, Relationship -> Try(Str, Failure)
 resolve_target = |source, rel| {
 	target = trim_xml_space(rel.target)
 	invalid = InvalidPartTarget({ source, target: rel.target })
@@ -568,23 +677,25 @@ expect {
 		and ["http:q.xml", "//xl/q.xml", "sheets//q.xml", "sheets/.", "sheets/x/..", "../../q.xml"].all(rejects)
 }
 
-read_sheet : Str, Dict(Str, Relationship), Archive, ElementData -> Try(Try(SheetEntry, [NotWorksheet]), Xlsx.ReadError)
+read_sheet : Str, Dict(Str, Relationship), Archive, ElementData -> Try(Try(SheetEntry, [NotWorksheet]), Failure)
 read_sheet = |path, relationships, source, element| {
-	name = attribute(element.attributes, "name") ? |_| InvalidSheet({ path, name: "" })
-	rel_attr = element.attributes.find_first(|item| item.name.local == "id" and (item.name.namespace == Uri(office_rel_ns) or item.name.namespace == Uri(strict_office_rel_ns))) ? |_| InvalidSheet({ path, name })
-	rel = relationships.get(rel_attr.value) ? |_| MissingRelationship({ path, id: rel_attr.value })
+	raw_name = attribute(element.attributes, "name") ? |_| InvalidSheet({ part: path, problem: MissingName })
+	name = decode_xstring(raw_name)
+	rel_attr = element.attributes.find_first(|item| item.name.local == "id" and (item.name.namespace == Uri(office_rel_ns) or item.name.namespace == Uri(strict_office_rel_ns))) ? |_| InvalidSheet({ part: path, problem: MissingRelationshipId(name) })
+	rel = relationships.get(rel_attr.value) ? |_| MissingRelationship({ part: path, id: rel_attr.value })
 	if !is_relationship_type(rel, "worksheet") {
 		return Ok(Err(NotWorksheet))
 	}
 	resolved = resolve_target(path, rel)?
 	part = source.part_name(resolved)?
-	visibility = match attribute(element.attributes, "state") ?? "visible" {
+	state = attribute(element.attributes, "state") ?? "visible"
+	visibility = match state {
 		"visible" => Visible
 		"hidden" => Hidden
 		"veryHidden" => VeryHidden
-		_ => return Err(InvalidSheet({ path, name }))
+		_ => return Err(InvalidSheet({ part: path, problem: InvalidState({ name, state }) }))
 	}
-	Ok(Ok({ name: decode_xstring(name), part, visibility }))
+	Ok(Ok({ name, part, visibility }))
 }
 
 # Match a path from the document root, handing only each selected subtree to
@@ -612,11 +723,11 @@ Walker : {
 	worksheet_alternate : Bool,
 }
 
-walker : Part, Xlsx.Limits, NamespaceFamily, List(Str), [WorksheetGrid, AnyContainers] -> Try(Walker, Xlsx.ReadError)
+walker : Part, Xlsx.Limits, NamespaceFamily, List(Str), [WorksheetGrid, AnyContainers] -> Try(Walker, Failure)
 walker = |part, limits, family, names, containers| {
 	props : Xml.ReaderProps
 	props = { max_depth: limits.max_xml_depth, max_elements: limits.max_xml_elements, max_attributes: limits.max_xml_attributes }
-	reader = XmlNs.reader(part.text, props) ? |error| XmlRead({ path: part.path, error })
+	reader = XmlNs.reader(part.text, props) ? |error| xml_failure(part.path, error)
 	Ok(
 		{
 			reader,
@@ -632,7 +743,7 @@ walker = |part, limits, family, names, containers| {
 	)
 }
 
-walk_next : Walker -> Try([Found(ElementData, Walker), Finished], Xlsx.ReadError)
+walk_next : Walker -> Try([Found(ElementData, Walker), Finished], Failure)
 walk_next = |state| {
 	path = state.part
 	names = state.names
@@ -640,7 +751,7 @@ walk_next = |state| {
 	# The container is the element immediately above the nodes we deliver.
 	parent_depth = names.len() - 2
 	parent_name = names.get(parent_depth) ?? ""
-	wrap_xml_error = |error| XmlRead({ path, error })
+	wrap_xml_error = |error| xml_failure(path, error)
 	var $reader = state.reader
 	var $depth = state.depth
 	var $matched = state.matched
@@ -666,27 +777,27 @@ walk_next = |state| {
 						Failed(error) => return Err(wrap_xml_error(error))
 						_ => {
 							{ line, column } = rest.location()
-							return Err(wrap_xml_error(InvalidXml({ line, column, message: "expected an element after its start tag" })))
+							return Err(InvalidXml({ part: path, line, column, problem: "expected an element after its start tag" }))
 						}
 					}
 				} else {
 					if matches {
 						if check_worksheet and $matched == parent_depth {
 							if $saw_container {
-								return Err(InvalidContainer({ path, name: parent_name, reason: Duplicate }))
+								return Err(InvalidContainer({ part: path, name: parent_name, reason: Duplicate }))
 							}
 							$saw_container = Bool.True
 						}
 						$matched = $matched + 1
 					} else if $depth == 0 {
-						return Err(UnexpectedRoot({ path, expected: names.first() ?? "" }))
+						return Err(UnexpectedRoot({ part: path, expected: names.first() ?? "" }))
 					} else if check_worksheet and $depth == $matched and is_alternate_content(start.name) {
 						if $matched == parent_depth {
 							# This may wrap non-grid content such as a drawing.
 							# Only require a diagnosis here when the grid is absent.
 							$worksheet_alternate = Bool.True
 						} else {
-							return Err(UnsupportedWorksheetMarkup({ path, container: SheetData }))
+							return Err(UnsupportedWorksheetMarkup({ part: path, container: SheetData }))
 						}
 					}
 					$depth = $depth + 1
@@ -706,9 +817,9 @@ walk_next = |state| {
 			Done => {
 				if check_worksheet and !$saw_container {
 					if $worksheet_alternate {
-						return Err(UnsupportedWorksheetMarkup({ path, container: Worksheet }))
+						return Err(UnsupportedWorksheetMarkup({ part: path, container: Worksheet }))
 					}
-					return Err(InvalidContainer({ path, name: parent_name, reason: Missing }))
+					return Err(InvalidContainer({ part: path, name: parent_name, reason: Missing }))
 				}
 				return Ok(Finished)
 			}
@@ -718,7 +829,7 @@ walk_next = |state| {
 }
 
 # Fold over every element a walk delivers, for parts read in one go.
-fold_elements : Part, Xlsx.Limits, NamespaceFamily, List(Str), [WorksheetGrid, AnyContainers], a, (a, ElementData -> Try(a, Xlsx.ReadError)) -> Try(a, Xlsx.ReadError)
+fold_elements : Part, Xlsx.Limits, NamespaceFamily, List(Str), [WorksheetGrid, AnyContainers], a, (a, ElementData -> Try(a, Failure)) -> Try(a, Failure)
 fold_elements = |part, limits, family, names, containers, initial, step| {
 	var $walker = walker(part, limits, family, names, containers)?
 	var $acc = initial
@@ -737,34 +848,34 @@ fold_elements = |part, limits, family, names, containers, initial, step| {
 # and a failure ends the iteration after it is reported.
 RowState : [Unopened, Reading({ walker : Walker, previous : U32 }), Ended]
 
-next_row : List(Str), Walker, U32 -> Try((Try(Xlsx.Row, Xlsx.ReadError), RowState), [NoMore])
+next_row : List(Str), Walker, U32 -> Try((Try(Xlsx.Row, Xlsx.RowsError), RowState), [NoMore])
 next_row = |strings, current, previous|
 	match walk_next(current) {
 		Ok(Found(element, rest)) =>
 			match read_row(current.part, strings, previous, element) {
 				Ok(row) => Ok((Ok(row), Reading({ walker: rest, previous: row.number })))
-				Err(error) => Ok((Err(error), Ended))
+				Err(failure) => Ok((Err(rows_error(failure)), Ended))
 			}
 		Ok(Finished) => Err(NoMore)
-		Err(error) => Ok((Err(error), Ended))
+		Err(failure) => Ok((Err(rows_error(failure)), Ended))
 	}
 
 is_alternate_content : XmlNs.Name -> Bool
 is_alternate_content = |name| name.local == "AlternateContent" and name.namespace == Uri("http://schemas.openxmlformats.org/markup-compatibility/2006")
 
-read_row : Str, List(Str), U32, ElementData -> Try(Xlsx.Row, Xlsx.ReadError)
+read_row : Str, List(Str), U32, ElementData -> Try(Xlsx.Row, Failure)
 read_row = |path, strings, previous, row| {
 	number = match attribute(row.attributes, "r") {
 		Ok(raw) => {
-			parsed = xml_index(raw, U32.from_str) ? |_| InvalidRow({ path, number: raw })
+			parsed = xml_index(raw, U32.from_str) ? |_| InvalidRow({ part: path, number: raw })
 			if parsed == 0 or parsed > Coordinate.max_row {
-				return Err(InvalidRow({ path, number: raw }))
+				return Err(InvalidRow({ part: path, number: raw }))
 			}
 			parsed
 		}
 		Err(_) => {
 			if previous == Coordinate.max_row {
-				return Err(InvalidRow({ path, number: "" }))
+				return Err(InvalidRow({ part: path, number: (previous.to_u64() + 1).to_str() }))
 			}
 			previous + 1
 		}
@@ -779,34 +890,34 @@ read_row = |path, strings, previous, row| {
 				$cells = $cells.append(cell)
 				$column = cell.column
 			}
-			Element(element) if is_alternate_content(element.name) => return Err(UnsupportedWorksheetMarkup({ path, container: Row(number) }))
+			Element(element) if is_alternate_content(element.name) => return Err(UnsupportedWorksheetMarkup({ part: path, container: Row(number) }))
 			_ => {}
 		}
 	}
 	Ok({ number, cells: $cells })
 }
 
-read_cell : Str, List(Str), U32, U32, ElementData -> Try(Xlsx.Cell, Xlsx.ReadError)
+read_cell : Str, List(Str), U32, U32, ElementData -> Try(Xlsx.Cell, Failure)
 read_cell = |path, strings, row, previous, element| {
 	{ reference, column } = match attribute(element.attributes, "r") {
 		Ok(address) => {
-			coordinate = Coordinate.parse(address) ? |_| InvalidCell({ path, reference: address, reason: Reference })
+			coordinate = Coordinate.parse(address) ? |_| InvalidCell({ part: path, reference: address, reason: Reference })
 			if coordinate.row != row {
-				return Err(InvalidCell({ path, reference: address, reason: Reference }))
+				return Err(InvalidCell({ part: path, reference: address, reason: Reference }))
 			}
 			{ reference: address, column: coordinate.column }
 		}
 		Err(_) => {
 			next = previous + 1
 			if next > Coordinate.max_column {
-				return Err(InvalidCell({ path, reference: Coordinate.reference({ row, column: next }), reason: Reference }))
+				return Err(InvalidCell({ part: path, reference: Coordinate.reference({ row, column: next }), reason: Reference }))
 			}
 			{ reference: Coordinate.reference({ row, column: next }), column: next }
 		}
 	}
 
 	style = match attribute(element.attributes, "s") {
-		Ok(raw) => xml_index(raw, U32.from_str) ? |_| InvalidCell({ path, reference, reason: Style })
+		Ok(raw) => xml_index(raw, U32.from_str) ? |_| InvalidCell({ part: path, reference, reason: Style })
 		Err(_) => 0
 	}
 	var $formula = Constant
@@ -821,14 +932,14 @@ read_cell = |path, strings, row, previous, element| {
 				$inline = rich_text(node)
 			}
 			Element(node) if is_sheet_name(node.name, "f") => {
-				$formula = read_formula(node) ? |_| InvalidCell({ path, reference, reason: Formula })
+				$formula = read_formula(node) ? |_| InvalidCell({ part: path, reference, reason: Formula })
 			}
-			Element(node) if is_alternate_content(node.name) => return Err(UnsupportedWorksheetMarkup({ path, container: Cell(reference) }))
+			Element(node) if is_alternate_content(node.name) => return Err(UnsupportedWorksheetMarkup({ part: path, container: Cell(reference) }))
 			_ => {}
 		}
 	}
 	kind = attribute(element.attributes, "t") ?? "n"
-	value = cell_value(strings, kind, $raw, $inline) ? |reason| InvalidCell({ path, reference, reason })
+	value = cell_value(strings, kind, $raw, $inline) ? |reason| InvalidCell({ part: path, reference, reason })
 	Ok({ column, style: Xlsx.Style.(style), value, formula: $formula })
 }
 
@@ -1038,15 +1149,15 @@ SharedStringState : {
 	strings : List(Str),
 }
 
-read_shared_strings : Part, Xlsx.Limits -> Try(List(Str), Xlsx.ReadError)
+read_shared_strings : Part, Xlsx.Limits -> Try(List(Str), Failure)
 read_shared_strings = |part, limits| {
 	props : Xml.ReaderProps
 	props = { max_depth: limits.max_xml_depth, max_elements: limits.max_xml_elements, max_attributes: limits.max_xml_attributes }
 	initial : SharedStringState
 	initial = { depth: 0, scope: OutsideItem, text_depth: 0, text: "", value: "", wrong_root: Bool.False, strings: [] }
-	read = XmlNs.fold_source(part.text, props, initial, read_shared_event) ? |error| XmlRead({ path: part.path, error })
+	read = XmlNs.fold_source(part.text, props, initial, read_shared_event) ? |error| xml_failure(part.path, error)
 	if read.wrong_root {
-		Err(UnexpectedRoot({ path: part.path, expected: "sst" }))
+		Err(UnexpectedRoot({ part: part.path, expected: "sst" }))
 	} else {
 		Ok(read.strings)
 	}
@@ -1192,20 +1303,24 @@ append_code = |bytes, cp| {
 	}
 }
 
-test_sheet : Str -> Try(List(Xlsx.Row), Xlsx.ReadError)
+test_sheet : Str -> Try(List(Xlsx.Row), Xlsx.RowsError)
 test_sheet = |body| test_sheet_with(body, {})
 
-test_sheet_with : Str, Xlsx.Limits -> Try(List(Xlsx.Row), Xlsx.ReadError)
+test_sheet_with : Str, Xlsx.Limits -> Try(List(Xlsx.Row), Xlsx.RowsError)
 test_sheet_with = |body, limits| test_worksheet("<s:sheetData>${body}</s:sheetData>", limits)
 
-test_worksheet : Str, Xlsx.Limits -> Try(List(Xlsx.Row), Xlsx.ReadError)
-test_worksheet = |body, limits| {
-	workbook = test_workbook(body, limits)?
-	sheet = workbook.sheet("Data") ? |_| MissingWorkbook
-	sheet.read_rows()
-}
+test_worksheet : Str, Xlsx.Limits -> Try(List(Xlsx.Row), Xlsx.RowsError)
+test_worksheet = |body, limits|
+	match test_workbook(body, limits) {
+		Ok(workbook) =>
+			match workbook.sheet("Data") {
+				Ok(sheet) => sheet.read_rows()
+				Err(_) => crash "the test workbook has no Data sheet"
+			}
+		Err(_) => crash "the test workbook does not open"
+	}
 
-test_workbook : Str, Xlsx.Limits -> Try(Xlsx.Workbook, Xlsx.ReadError)
+test_workbook : Str, Xlsx.Limits -> Try(Xlsx.Workbook, Xlsx.OpenError)
 test_workbook = |body, limits| {
 	office = office_rel_ns
 	relationships = relationships_ns
@@ -1275,7 +1390,7 @@ expect {
 
 ## A formula missing what its type requires is a located error.
 expect {
-	invalid = Err(InvalidCell({ path: "separate/data.xml", reference: "A1", reason: Formula }))
+	invalid = Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: Formula }))
 	["<s:f t='shared'/>", "<s:f t='array'>1</s:f>", "<s:f t='dataTable' ref='A1'/>", "<s:f t='dataTable' ref='A1' r1='B1' dt2D='1'/>", "<s:f t='dataTable' ref='A1' r1='B1' dtr='yes'/>", "<s:f t='other'/>"]
 		.all(|body| test_sheet("<s:row><s:c>${body}</s:c></s:row>") == invalid)
 }
@@ -1284,13 +1399,53 @@ expect {
 expect Xlsx.cell_reference({ row: 7, column: 2 }) == "B7" and Xlsx.cell_reference({ row: 1_048_576, column: 16_384 }) == "XFD1048576"
 
 ## An implicit column after XFD is located by the reference it would have had.
-expect test_sheet("<s:row r='7'><s:c r='XFD7'/><s:c/></s:row>") == Err(InvalidCell({ path: "separate/data.xml", reference: "XFE7", reason: Reference }))
+expect test_sheet("<s:row r='7'><s:c r='XFD7'/><s:c/></s:row>") == Err(InvalidCell({ part: "separate/data.xml", reference: "XFE7", reason: Reference }))
+
+## An implicit row after the last is located by the number it would have had.
+expect test_sheet("<s:row r='1048576'/><s:row/>") == Err(InvalidRow({ part: "separate/data.xml", number: "1048577" }))
+
+# A package whose workbook part lists the given sheets, each a worksheet.
+test_open : Str, Str -> Try(Xlsx.Workbook, Xlsx.OpenError)
+test_open = |sheets, relationships| {
+	office = office_rel_ns
+	namespace = sheet_ns
+	parts = [
+		{ path: "[Content_Types].xml", content: "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'/>".to_utf8() },
+		{ path: "_rels/.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='r1' Type='${office}/officeDocument' Target='book.xml'/></Relationships>".to_utf8() },
+		{ path: "book.xml", content: "<workbook xmlns='${namespace}' xmlns:r='${office}'><sheets>${sheets}</sheets></workbook>".to_utf8() },
+		{ path: "_rels/book.xml.rels", content: "<Relationships xmlns='${relationships_ns}'>${relationships}<Relationship Id='s' Type='${office}/worksheet' Target='s.xml'/></Relationships>".to_utf8() },
+		{ path: "s.xml", content: "<worksheet xmlns='${namespace}'><sheetData/></worksheet>".to_utf8() },
+	]
+	Xlsx.open(Archive.create(parts), {})
+}
+
+## Malformed sheet and relationship records name what is missing or wrong.
+expect {
+	opened = |sheets, relationships| test_open(sheets, relationships).map_ok(|_| {})
+	invalid_sheet = |problem| Err(InvalidSheet({ part: "book.xml", problem }))
+	invalid_rel = |problem| Err(InvalidRelationship({ part: "_rels/book.xml.rels", problem }))
+	opened("<sheet r:id='s'/>", "") == invalid_sheet(MissingName)
+		and opened("<sheet name='A_x0042_'/>", "") == invalid_sheet(MissingRelationshipId("AB"))
+		and opened("<sheet name='A' state='gone' r:id='s'/>", "") == invalid_sheet(InvalidState({ name: "A", state: "gone" }))
+		and opened("", "<Relationship Type='t' Target='x'/>") == invalid_rel(MissingId)
+		and opened("", "<Relationship Id='x' Target='x'/>") == invalid_rel(MissingType("x"))
+		and opened("", "<Relationship Id='x' Type='t'/>") == invalid_rel(MissingTarget("x"))
+		and opened("<sheet name='A' r:id='s'/>", "") == Ok({})
+}
+
+## Package and XML limits are reported against the limit and where they were exceeded.
+expect {
+	bytes = Xlsx.create({ headers: ["A"], rows: [] })
+	Xlsx.open(bytes, { max_entries: 4 }).map_ok(|_| {}) == Err(LimitExceeded({ limit: MaxEntries, max: 4, at: Package }))
+		and Xlsx.open(bytes, { max_xml_depth: 1 }).map_ok(|_| {}) == Err(LimitExceeded({ limit: MaxXmlDepth, max: 1, at: Part("_rels/.rels") }))
+		and Xlsx.open([], {}).map_ok(|_| {}) == Err(InvalidArchive(NotZip))
+}
 
 ## A reference outside Excel's column bounds returns a located error.
-expect test_sheet("<s:row><s:c r='XFE1'/></s:row>") == Err(InvalidCell({ path: "separate/data.xml", reference: "XFE1", reason: Reference }))
+expect test_sheet("<s:row><s:c r='XFE1'/></s:row>") == Err(InvalidCell({ part: "separate/data.xml", reference: "XFE1", reason: Reference }))
 
 ## A shared string index outside the table returns a located error.
-expect test_sheet("<s:row><s:c t='s'><s:v>42</s:v></s:c></s:row>") == Err(InvalidCell({ path: "separate/data.xml", reference: "A1", reason: SharedStringIndex }))
+expect test_sheet("<s:row><s:c t='s'><s:v>42</s:v></s:c></s:row>") == Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: SharedStringIndex }))
 
 ## Limits reject the worksheet before the parser receives its XML.
 expect {
@@ -1303,7 +1458,7 @@ expect {
 ## A valid first row cannot hide malformed XML later in the same sheet.
 expect {
 	match test_sheet("<s:row/><s:row><s:c></s:row>") {
-		Err(XmlRead({ path: "separate/data.xml", .. })) => Bool.True
+		Err(InvalidXml({ part: "separate/data.xml", .. })) => Bool.True
 		_ => Bool.False
 	}
 }
@@ -1350,10 +1505,10 @@ expect {
 
 ## Spreadsheet integers and numeric cell values do not accept Roc's literal syntax or non-finite doubles.
 expect {
-	row_error = Err(InvalidRow({ path: "separate/data.xml", number: "1_000" }))
-	style_error = Err(InvalidCell({ path: "separate/data.xml", reference: "A1", reason: Style }))
-	index_error = Err(InvalidCell({ path: "separate/data.xml", reference: "A1", reason: SharedStringIndex }))
-	value_error = Err(InvalidCell({ path: "separate/data.xml", reference: "A1", reason: Value }))
+	row_error = Err(InvalidRow({ part: "separate/data.xml", number: "1_000" }))
+	style_error = Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: Style }))
+	index_error = Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: SharedStringIndex }))
+	value_error = Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: Value }))
 	test_sheet("<s:row r='1_000'/>") == row_error
 		and test_sheet("<s:row><s:c s='0x10'/></s:row>") == style_error
 		and test_sheet("<s:row><s:c t='s'><s:v>0_0</s:v></s:c></s:row>") == index_error
@@ -1363,8 +1518,8 @@ expect {
 ## An empty sheetData is a valid grid. A missing or duplicate grid is malformed.
 expect {
 	test_worksheet("<s:sheetData/>", {}) == Ok([])
-		and test_worksheet("<s:row/>", {}) == Err(InvalidContainer({ path: "separate/data.xml", name: "sheetData", reason: Missing }))
-		and test_worksheet("<s:sheetData><s:row/></s:sheetData><s:sheetData/>", {}) == Err(InvalidContainer({ path: "separate/data.xml", name: "sheetData", reason: Duplicate }))
+		and test_worksheet("<s:row/>", {}) == Err(InvalidContainer({ part: "separate/data.xml", name: "sheetData", reason: Missing }))
+		and test_worksheet("<s:sheetData><s:row/></s:sheetData><s:sheetData/>", {}) == Err(InvalidContainer({ part: "separate/data.xml", name: "sheetData", reason: Duplicate }))
 }
 
 ## The shared-string scanner preserves item indices, XML text fragments and rich runs.
@@ -1377,9 +1532,9 @@ expect {
 expect {
 	wrong = { path: "shared.xml", text: "<si xmlns='${sheet_ns}'/>" }
 	valid = { path: "shared.xml", text: "<sst xmlns='${sheet_ns}'><si><t>test</t></si></sst>" }
-	read_shared_strings(wrong, {}) == Err(UnexpectedRoot({ path: wrong.path, expected: "sst" }))
+	read_shared_strings(wrong, {}) == Err(UnexpectedRoot({ part: wrong.path, expected: "sst" }))
 		and match read_shared_strings(valid, { max_xml_elements: 2 }) {
-			Err(XmlRead({ error: LimitExceeded(_), .. })) => Bool.True
+			Err(LimitExceeded({ limit: MaxXmlElements, max: 2, at: Part("shared.xml") })) => Bool.True
 			_ => Bool.False
 		}
 }
@@ -1396,10 +1551,10 @@ expect {
 	row_wrapper = alternate_with_fallback("<s:row r='2'><s:c><s:v>1</s:v></s:c></s:row>")
 	cell_wrapper = alternate_with_fallback("<s:c r='B2'><s:v>1</s:v></s:c>")
 	cache_wrapper = alternate_with_fallback("<s:v>1</s:v>")
-	test_worksheet(grid_wrapper, {}) == Err(UnsupportedWorksheetMarkup({ path, container: Worksheet }))
-		and test_sheet("<s:row/>${row_wrapper}") == Err(UnsupportedWorksheetMarkup({ path, container: SheetData }))
-		and test_sheet("<s:row r='2'><s:c r='A2'/>${cell_wrapper}</s:row>") == Err(UnsupportedWorksheetMarkup({ path, container: Row(2) }))
-		and test_sheet("<s:row><s:c r='C1'><s:f>1</s:f>${cache_wrapper}</s:c></s:row>") == Err(UnsupportedWorksheetMarkup({ path, container: Cell("C1") }))
+	test_worksheet(grid_wrapper, {}) == Err(UnsupportedWorksheetMarkup({ part: path, container: Worksheet }))
+		and test_sheet("<s:row/>${row_wrapper}") == Err(UnsupportedWorksheetMarkup({ part: path, container: SheetData }))
+		and test_sheet("<s:row r='2'><s:c r='A2'/>${cell_wrapper}</s:row>") == Err(UnsupportedWorksheetMarkup({ part: path, container: Row(2) }))
+		and test_sheet("<s:row><s:c r='C1'><s:f>1</s:f>${cache_wrapper}</s:c></s:row>") == Err(UnsupportedWorksheetMarkup({ part: path, container: Cell("C1") }))
 }
 
 ## Worksheet-level drawing variants and similarly named foreign markup remain skippable.
