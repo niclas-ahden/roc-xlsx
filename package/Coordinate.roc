@@ -14,17 +14,27 @@ Coordinate :: [].{
 	## times ten plus nine cannot overflow, so the bound check is exact.
 	row_step : U32, U8 -> Try(U32, [OutOfRange])
 	row_step = |row, digit| {
-		next = row * 10 + (digit - '0').to_u32()
-		if next > Coordinate.max_row Err(OutOfRange) else Ok(next)
+		next = Coordinate.append_digit(row, (digit - '0').to_u32())
+		if (next > Coordinate.max_row) Err(OutOfRange) else Ok(next)
 	}
+
+	## The arithmetic of [Coordinate.row_step], for a digit from 0 to 9. It
+	## has no annotation so that fuzz/coordinate_arithmetic proves this
+	## definition with `Solve` for every value.
+	append_digit = |row, digit| row * 10 + digit
 
 	## Append a column letter, `A` to `Z`, to a column number in bijective
 	## base 26. A column within bounds times 26 plus 26 cannot overflow.
 	column_step : U32, U8 -> Try(U32, [OutOfRange])
 	column_step = |column, letter| {
-		next = column * 26 + (letter - 'A').to_u32() + 1
-		if next > Coordinate.max_column Err(OutOfRange) else Ok(next)
+		next = Coordinate.append_letter(column, (letter - 'A').to_u32())
+		if (next > Coordinate.max_column) Err(OutOfRange) else Ok(next)
 	}
+
+	## The arithmetic of [Coordinate.column_step], for a letter from 0 (`A`)
+	## to 25 (`Z`). It has no annotation so that fuzz/coordinate_arithmetic
+	## proves this definition with `Solve` for every value.
+	append_letter = |column, letter| column * 26 + letter + 1
 
 	## Parse an A1 reference with uppercase letters and no `$` markers.
 	parse : Str -> Try({ row : U32, column : U32 }, [BadReference])
