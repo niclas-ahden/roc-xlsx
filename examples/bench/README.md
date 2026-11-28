@@ -1073,6 +1073,26 @@ from 1,361 of 1,518 to 179 of 1,517. Before the change, 1,354 of the copy
 samples came from one list reallocation stack. Both binaries reported
 214,293 bytes per prefix.
 
+Full traversal had a different profile. Across 480 passes the two
+builds emitted the same 1,888,409,280 bytes in 15,732,000 chunks. Direct
+copy samples rose from 88 of 1,515 to 209 of 1,518. Three native call
+sites moving the returned iterator state accounted for 133 of the
+follow-up copy samples.
+
+A record state without a completion tag and a state that carried the
+remaining entries as a slice each changed full traversal by at most
+1.4%. Using one callback for both edited and unedited streams recovered
+4.4–6.1% on full traversal, but used 9.5 times as much CPU for 4,096
+chunks and 30 times as much for 12,000 as the separate iterators.
+Many-entry streamed save used 5.2% more CPU. All three passed the 128
+package tests and remained local.
+
+On top of the published ZIP source directly, the four-appends local
+header used 2.4–2.9% less CPU on full traversal, 3.9–4.2% less for the
+two partial traversals, and 2.9% less for many-entry whole repacks.
+All 244 package and dependency tests passed. Each timed save matched
+byte for byte and passed CRC checks. This also uses a local ZIP override.
+
 Against its matched compact-and-bulk baseline, a 32-bit ordinal table
 kept ordinary open CPU within 2%. At 98,304 entries it used 2.7% less CPU
 and 3.0 MiB less peak RSS. At 131,072 entries CPU was flat and peak RSS
