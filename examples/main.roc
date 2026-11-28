@@ -8,14 +8,19 @@ import pf.Stdout
 import xlsx.Xlsx
 
 main! = |_args| {
-	bytes = Xlsx.create({
-		headers: ["Name", "Email", "Score"],
-		rows: [
-			["Alice", "alice@example.com", "95"],
-			["Bob", "bob@example.com", "87"],
-			["Carol", "carol@example.com", "92"],
+	bytes = Xlsx.create(
+		[
+			{
+				name: "Scores",
+				rows: [
+					[Text("Name"), Text("Email"), Text("Score")],
+					[Text("Alice"), Text("alice@example.com"), Number(95)],
+					[Text("Bob"), Text("bob@example.com"), Number(87)],
+					[Text("Carol"), Text("carol@example.com"), Number(92)],
+				],
+			},
 		],
-	})
+	)?
 
 	Path.write_bytes!(Path.utf8("example.xlsx"), bytes)?
 	Stdout.line!("Wrote example.xlsx (${bytes.len().to_str()} bytes)")

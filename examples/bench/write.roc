@@ -25,8 +25,9 @@ main! = |args| {
 			return Err(Usage)
 		}
 	}
-	rows = List.repeat({}, count).map_with_index(|_, index| [index.to_str(), "metrics & figures", "α β", "literal _x0010_", ""])
-	bytes = Xlsx.create({ headers: ["Index", "Label", "Unicode", "Code", "Empty"], rows })
+	header = ["Index", "Label", "Unicode", "Code", "Empty"].map(|text| Text(text))
+	rows = List.repeat({}, count).map_with_index(|_, index| [Text(index.to_str()), Text("metrics & figures"), Text("α β"), Text("literal _x0010_"), Text("")])
+	bytes = Xlsx.create([{ name: "Sheet1", rows: rows.prepend(header) }])?
 	Path.write_bytes!(output, bytes)?
 	Stdout.line!("Wrote ${bytes.len().to_str()} bytes")
 }

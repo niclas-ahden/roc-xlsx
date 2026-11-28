@@ -30,9 +30,11 @@ def relationships(entries, office=OFFICE):
     )
 
 
-def content_types(workbook, worksheets, strings=None, styles=None):
+def content_types(workbook, worksheets, strings=None, styles=None, calc=None):
     prefix = "application/vnd.openxmlformats-officedocument.spreadsheetml."
     overrides = [(workbook, "sheet.main"), *((sheet, "worksheet") for sheet in worksheets)]
+    if calc:
+        overrides.append((calc, "calcChain"))
     if strings:
         overrides.append((strings, "sharedStrings"))
     if styles:
@@ -47,8 +49,8 @@ def content_types(workbook, worksheets, strings=None, styles=None):
     )
 
 
-def worksheet(rows, namespace=SHEET):
-    return f'{XML}<worksheet xmlns="{namespace}"><sheetData>{rows}</sheetData></worksheet>'
+def worksheet(rows, namespace=SHEET, before="", after=""):
+    return f'{XML}<worksheet xmlns="{namespace}">{before}<sheetData>{rows}</sheetData>{after}</worksheet>'
 
 
 def write_zip(path, entries):
@@ -85,7 +87,7 @@ def corpus(directory):
     strings = "tables/words.xml"
     styles = "tables/styles.xml"
     paths = {
-        "[Content_Types].xml": content_types(workbook, [data, empty], strings, styles),
+        "[Content_Types].xml": content_types(workbook, [data, empty], strings, styles, "custom/calcChain.xml"),
         "_rels/.rels": relationships([("root", "officeDocument", "custom/book.xml", "")]),
         workbook: f"""{XML}<s:workbook xmlns:s="{SHEET}" xmlns:link="{OFFICE}">
   <s:workbookPr date1904="  1  "/>
@@ -100,7 +102,10 @@ def corpus(directory):
             ("strings", "sharedStrings", "../tables/words.xml", ""),
             ("styles", "styles", "../tables/styles.xml", ""),
             ("data", "worksheet", "../tabs/./table.xml", ""),
+            ("calc", "calcChain", "calcChain.xml", ""),
         ]),
+        # Cells change when rows are rewritten, so the chain goes then.
+        "custom/calcChain.xml": f'{XML}<calcChain xmlns="{SHEET}"><c r="F7" i="1"/><c r="J7"/></calcChain>',
         strings: f"""{XML}<sst xmlns="{SHEET}" count="3" uniqueCount="2">
   <si><t xml:space="preserve">  Salam Ω  </t></si>
   <si><r><rPr><b/></rPr><t>East</t></r><r><t> &amp; West</t></r>
@@ -137,7 +142,7 @@ def corpus(directory):
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>""",
         data: worksheet("""
-  <row r="1">
+  <row r="1" spans="1:8" ht="24" customHeight="1">
     <c r="A1" t="s"><v>0</v></c>
     <c r="C1" t="inlineStr"><is><r><t>a&lt;b</t></r><r><t>🥝</t></r></is></c>
     <c r="E1" t="inlineStr"><is><t>carriage_x000D_return / _x005F_x0041_</t></is></c>
@@ -207,7 +212,8 @@ def corpus(directory):
     <c r="I12" s="13" t="str"><f>TEXT(A10,&quot;yyyy&quot;)</f><v>2027</v></c>
     <c r="J12" s="2" t="d"><v>2025-02-03</v></c>
     <c r="K12" s="1"><v>-0.5</v></c>
-  </row>"""),
+  </row>""", before='<dimension ref="A1:XFD12"/><cols><col min="1" max="2" width="18" customWidth="1"/></cols>',
+            after='<mergeCells count="1"><mergeCell ref="C3:D3"/></mergeCells>'),
         empty: worksheet(""),
         "custom/opaque.bin": bytes(range(256)),
     }
@@ -220,7 +226,7 @@ def corpus(directory):
         "_rels/.rels": relationships([("strict", "officeDocument", "/xl/workbook.xml", "")], STRICT_OFFICE),
         strict_book: (
             f'{XML}<workbook xmlns="{STRICT_SHEET}" xmlns:r="{STRICT_OFFICE}"><sheets>'
-            '<sheet name="Strict" sheetId="1" r:id="sheet"/></sheets></workbook>'
+            '<sheet name="Strict" sheetId="1" r:id="sheet"/></sheets><calcPr calcId="191029" fullCalcOnLoad="0"/></workbook>'
         ),
         "xl/_rels/workbook.xml.rels": relationships(
             [("sheet", "worksheet", "worksheets/sheet1.xml", "")], STRICT_OFFICE

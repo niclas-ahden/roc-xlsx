@@ -30,6 +30,7 @@ main! = |args| {
 					book = Xlsx.open(Path.read_bytes!(input)?, {})?
 					Path.write_bytes!(output, book.to_bytes())
 				}
+				Ok("rewrite") => rewrite!(input, output)
 				Ok("repack-stream") => {
 					book = Xlsx.open(Path.read_bytes!(input)?, {})?
 					File.with_writer!(
@@ -167,16 +168,35 @@ hex = |value| {
 hex_digit : U8 -> U8
 hex_digit = |digit| if (digit < 10) ('0' + digit) else ('a' + digit - 10)
 
+# Independently known in oracle/check.py: a sheet of text, written before
+# a sheet of every other kind of value.
 write_fixture! = |output| {
-	bytes = Xlsx.create({
-		headers: ["Item", "Note"],
-		rows: [
-			["007", "  padded  "],
-			["🥝", "José & 李"],
-			["=1+1", "a\nb"],
-			["_x0041_", "a\rb"],
-			["", "a\u(7)b"],
-		],
-	})
+	texts = [["Item", "Note"], ["007", "  padded  "], ["🥝", "José & 李"], ["=1+1", "a\nb"], ["_x0041_", "a\rb"], ["", "a\u(7)b"]]
+	date = |parts| Xlsx.DateTime.from_parts(parts).map_err(|_| InvalidFixtureDate)
+	small = Xlsx.Number.from_f64(-6.25e-7) ? |_| InvalidFixtureNumber
+	typed = [
+		[Text("Kind"), Text("Value")],
+		[Text("integer"), Number(95)],
+		[Text("decimal"), Number(Xlsx.Number.from_dec(0.1))],
+		[Text("small"), Number(small)],
+		[Text("boolean"), Boolean(Bool.True)],
+		[Text("error"), Error(DivZero)],
+		[Text("date"), DateTime(date({ year: 2025, month: 2, day: 3 })?)],
+		[Text("date and time"), DateTime(date({ year: 2025, month: 2, day: 3, hour: 12, minute: 45, second: 30, millisecond: 250 })?)],
+		[Text("leap day 1900"), DateTime(date({ year: 1900, month: 2, day: 29 })?)],
+		[Text("iso date"), IsoDate("2025-02-03T12:45:00")],
+		[Text("blank then text"), Blank, Text("after")],
+	]
+	bytes = Xlsx.create([{ name: "Text", rows: texts.map(|row| row.map(|text| Text(text))) }, { name: "Typed", rows: typed }])?
 	Path.write_bytes!(output, bytes)
+}
+
+# Write every sheet's rows back through an edit, then save.
+rewrite! = |input, output| {
+	var $book = Xlsx.open(Path.read_bytes!(input)?, {})?
+	for name in $book.sheets().map(|sheet| sheet.name()) {
+		sheet = $book.sheet(name)?
+		$book = sheet.with_rows(sheet.read_rows()?)?
+	}
+	Path.write_bytes!(output, $book.to_bytes())
 }

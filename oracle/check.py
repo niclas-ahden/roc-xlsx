@@ -6,12 +6,16 @@ and write sides with LibreOffice Calc. The harness builds the Roc driver once.
 
 import argparse
 import csv
+from datetime import datetime
 import difflib
+import posixpath
+import re
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from make_fixtures import corpus
@@ -27,6 +31,24 @@ CREATED = [
     ["_x0041_", "a\rb"],
     ["", "a\x07b"],
 ]
+# Independently known content of the Roc driver's second created sheet:
+# reference, kind, then the value, or for a date-time its system and parts.
+TYPED = [
+    ("A1", "text", "Kind"), ("B1", "text", "Value"),
+    ("A2", "text", "integer"), ("B2", "number", 95.0),
+    ("A3", "text", "decimal"), ("B3", "number", 0.1),
+    ("A4", "text", "small"), ("B4", "number", -6.25e-7),
+    ("A5", "text", "boolean"), ("B5", "boolean", True),
+    ("A6", "text", "error"), ("B6", "error", "#DIV/0!"),
+    ("A7", "text", "date"), ("B7", "datetime", ("1900", "2025-02-03T00:00:00.000")),
+    ("A8", "text", "date and time"), ("B8", "datetime", ("1900", "2025-02-03T12:45:30.250")),
+    ("A9", "text", "leap day 1900"), ("B9", "datetime", ("1900", "1900-02-29T00:00:00.000")),
+    ("A10", "text", "iso date"), ("B10", "isodate", "2025-02-03T12:45:00"),
+    ("A11", "text", "blank then text"), ("C11", "text", "after"),
+]
+# Parts an edit may change; every other part keeps its stored bytes.
+EDITED_KINDS = ("worksheet", "officeDocument", "calcChain")
+SHEET_DATA = re.compile(r"<(?:[A-Za-z_][\w.-]*:)?dimension\b[^>]*?(?:/>|>.*?</(?:[A-Za-z_][\w.-]*:)?dimension>)|<((?:[A-Za-z_][\w.-]*:)?)sheetData\b(?:[^>]*?/>|[^>]*>.*?</\1sheetData>)", re.S)
 # Independently known content of calc-fixture.fods.
 CALC_INPUT = [
     ("Source & calc", {
@@ -170,6 +192,78 @@ def compare_parts(original, rewritten):
                 raise AssertionError(f"{rewritten.name}: compressed ZIP part changed: {name}")
 
 
+def edited_parts(path):
+    """Map each part an edit may rewrite to its kind: the worksheets, the
+    workbook part and its relationships, the calculation chain, and the
+    content types."""
+    with ZipFile(path) as archive:
+        names = {name.lower(): name for name in archive.namelist()}
+        edited = {"[content_types].xml": "contentTypes"}
+        for name in archive.namelist():
+            if not name.lower().endswith(".rels"):
+                continue
+            source_folder = posixpath.dirname(posixpath.dirname(name))
+            for rel in ET.fromstring(archive.read(name)):
+                kind = rel.get("Type", "").rsplit("/", 1)[-1]
+                if kind not in EDITED_KINDS or rel.get("TargetMode") == "External":
+                    continue
+                target = rel.get("Target", "").strip(" \t\r\n")
+                part = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join(source_folder, target))
+                edited[part.lower()] = kind
+                if kind == "officeDocument":
+                    rels = posixpath.join(posixpath.dirname(part), "_rels", posixpath.basename(part) + ".rels")
+                    edited[rels.lower()] = "relationships"
+        return {names[name]: kind for name, kind in edited.items() if name in names}
+
+
+def outside_rows(xml):
+    """A worksheet's text without its declaration, dimension and rows."""
+    text = xml.decode("utf-16") if xml[:2] in (b"\xff\xfe", b"\xfe\xff") else xml.decode("utf-8")
+    return re.sub(r"^\ufeff?<\?xml[^>]*\?>", "", SHEET_DATA.sub("", text))
+
+
+def row_attributes(xml):
+    """Each row's attributes but its number and column span hint, by number."""
+    rows, number = {}, 0
+    for row in ET.fromstring(xml).iter():
+        if row.tag.endswith("}row"):
+            number = int(row.get("r", number + 1))
+            rows[number] = {key: value for key, value in row.attrib.items() if key not in ("r", "spans")}
+    return rows
+
+
+def compare_edit(original, rewritten):
+    """Parts outside an edit keep their stored bytes, worksheets keep all
+    but their rows and dimension, the calculation chain is dropped, and the
+    workbook asks for a full calculation on load."""
+    edited = edited_parts(original)
+    with (
+        original.open("rb") as left_file, rewritten.open("rb") as right_file,
+        ZipFile(original) as left, ZipFile(rewritten) as right,
+    ):
+        kept = set(right.namelist())
+        for name in left.namelist():
+            kind = edited.get(name)
+            if kind is None:
+                if name not in kept or compressed(left_file, left.getinfo(name)) != compressed(right_file, right.getinfo(name)):
+                    raise AssertionError(f"{rewritten.name}: an edit changed a part it does not own: {name}")
+            elif kind == "calcChain":
+                if name in kept:
+                    raise AssertionError(f"{rewritten.name}: an edit kept the calculation chain {name}")
+            elif kind == "worksheet":
+                if outside_rows(left.read(name)) != outside_rows(right.read(name)):
+                    raise AssertionError(f"{rewritten.name}: an edit changed a worksheet outside its rows: {name}")
+                if row_attributes(left.read(name)) != row_attributes(right.read(name)):
+                    raise AssertionError(f"{rewritten.name}: an edit changed the attributes of a row: {name}")
+                if any(child.tag.endswith("}dimension") for child in ET.fromstring(right.read(name))):
+                    raise AssertionError(f"{rewritten.name}: an edit kept a dimension that no longer describes the rows: {name}")
+            elif kind == "officeDocument":
+                workbook = ET.fromstring(right.read(name))
+                calc = [child for child in workbook if child.tag.endswith("}calcPr")]
+                if len(calc) != 1 or calc[0].get("fullCalcOnLoad", "").strip() not in ("1", "true"):
+                    raise AssertionError(f"{rewritten.name}: an edited workbook does not ask for recalculation")
+
+
 def validate(driver, source, output):
     expected = snapshot(source)
     same(f"{source.name}: Roc and Python readers", expected, roc_snapshot(driver, source))
@@ -180,7 +274,13 @@ def validate(driver, source, output):
         compare_parts(source, target)
         same(f"{target.name}: Roc after round trip", expected, roc_snapshot(driver, target))
         written[command] = target
-    print(f"PASS {source.name}: reader, ZIP part preservation, both round trips", flush=True)
+    target = output / f"{source.stem}.rewrite.xlsx"
+    run(driver, "rewrite", source, target)
+    compare_edit(source, target)
+    same(f"{target.name}: Python after rewriting every sheet's rows", expected, snapshot(target))
+    same(f"{target.name}: Roc after rewriting every sheet's rows", expected, roc_snapshot(driver, target))
+    written["rewrite"] = target
+    print(f"PASS {source.name}: reader, ZIP part preservation, both round trips, row rewrite", flush=True)
     return written
 
 
@@ -224,12 +324,49 @@ def calc_data(path):
     return sheets
 
 
+def typed_cells(sheet):
+    cells = []
+    for row in sheet["rows"]:
+        for cell in row["cells"]:
+            kind, value = cell["kind"], cell["value"]
+            if kind == "number":
+                value = float(value)
+            elif kind == "datetime":
+                if cell["style"]["format"] != {"code": "yyyy-mm-dd" if value["parts"].endswith("T00:00:00.000") else "yyyy-mm-dd hh:mm:ss"}:
+                    raise AssertionError(f"{cell['reference']}: unexpected date format {cell['style']}")
+                value = (value["system"], value["parts"])
+            cells.append((cell["reference"], kind, value))
+    return cells
+
+
+def calc_meaning(projection):
+    """What each cell of the Typed sheet means, as Calc keeps it: a number
+    to 15 significant digits (dates included, as serials), an ISO date as
+    its 1900-system serial, and no formula behind a constant. Calc resaves
+    booleans as TRUE()/FALSE() and errors as formulas."""
+    typed = next(sheet for sheet in projection["sheets"] if sheet["name"] == "Typed")
+    cells = {}
+    for row in typed["rows"]:
+        for cell in row["cells"]:
+            kind, value = cell["kind"], cell["value"]
+            if kind == "number":
+                kind, value = "number", float(f"{float(value):.15g}")
+            elif kind == "datetime":
+                kind, value = "number", float(f"{float(value['serial']):.15g}")
+            elif kind == "isodate":
+                moment = datetime.fromisoformat(value)
+                kind, value = "number", float(f"{(moment - datetime(1899, 12, 30)).total_seconds() / 86400:.15g}")
+            cells[cell["reference"]] = (kind, value)
+    return cells
+
+
 def check_libreoffice(soffice, work, driver, created, rewritten):
     print(run(soffice, "--version").strip(), flush=True)
     source = ROOT / "oracle" / "calc-fixture.fods"
     calc_book = convert(soffice, work, source, "xlsx", work / "calc-created")
     same("LibreOffice writer against source data", CALC_INPUT, calc_data(calc_book))
-    repacked = validate(driver, calc_book, rewritten)["repack-stream"]
+    validate_written = validate(driver, calc_book, rewritten)
+    repacked = validate_written["repack-stream"]
     converted = work / "calc-verified"
     # Calc can change its own XLSX representation when it opens and resaves
     # the file (for example, logical constants can become TRUE()/FALSE()).
@@ -237,6 +374,10 @@ def check_libreoffice(soffice, work, driver, created, rewritten):
     calc_resaved = convert(soffice, work, calc_book, "xlsx", converted)
     repacked_resaved = convert(soffice, work, repacked, "xlsx", converted)
     same("LibreOffice reads its repacked workbook", calc_data(calc_resaved), calc_data(repacked_resaved))
+    rewritten_resaved = convert(soffice, work, validate_written["rewrite"], "xlsx", work / "calc-rewritten")
+    same("LibreOffice reads its workbook after Roc rewrites every row", calc_data(calc_resaved), calc_data(rewritten_resaved))
+    created_resaved = convert(soffice, work, created, "xlsx", work / "created-verified")
+    same("LibreOffice reads every Roc-written value", calc_meaning(snapshot(created)), calc_meaning(snapshot(created_resaved)))
     csv_filter = "csv:Text - txt - csv (StarCalc):44,34,76,1"
     same("LibreOffice reads the Roc-generated workbook", CREATED,
          csv_rows(convert(soffice, work, created, csv_filter, converted)))
@@ -253,10 +394,14 @@ def check(roc, soffice):
         created = inputs / "roc-created.xlsx"
         run(driver, "create", created)
         actual = snapshot(created)
-        same("Roc writer against source data", CREATED,
-             [[cell["value"] for cell in row["cells"]] for row in actual["sheets"][0]["rows"]])
-        same("Roc writer emits only text cells", ["text"],
-             sorted({cell["kind"] for row in actual["sheets"][0]["rows"] for cell in row["cells"]}))
+        same("Roc writer sheets", [("Text", "visible"), ("Typed", "visible")],
+             [(sheet["name"], sheet["visibility"]) for sheet in actual["sheets"]])
+        text, typed = actual["sheets"]
+        same("Roc writer against source text", CREATED,
+             [[cell["value"] for cell in row["cells"]] for row in text["rows"]])
+        same("Roc writer emits only text cells on the text sheet", ["text"],
+             sorted({cell["kind"] for row in text["rows"] for cell in row["cells"]}))
+        same("Roc writer against source values", TYPED, typed_cells(typed))
         rewritten = work / "rewritten"
         rewritten.mkdir()
         for source in sorted(inputs.glob("*.xlsx")):

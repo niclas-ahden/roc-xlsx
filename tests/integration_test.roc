@@ -30,6 +30,10 @@ main! = |_args| {
 	Stdout.line!("All integration tests passed.")
 }
 
+## A workbook of one sheet of text cells: the headers, then the rows.
+text_workbook : { headers : List(Str), rows : List(List(Str)) } -> Try(List(U8), Xlsx.CreateError)
+text_workbook = |{ headers, rows }| Xlsx.create([{ name: "Sheet1", rows: rows.prepend(headers).map(|row| row.map(|text| Text(text))) }])
+
 run_test! : Str, (() => Try({}, _)) => Try({}, _)
 run_test! = |name, test!| {
 	test!()?
@@ -38,13 +42,13 @@ run_test! = |name, test!| {
 
 test_basic! : () => Try({}, _)
 test_basic! = || {
-	xlsx = Xlsx.create({
+	xlsx = text_workbook({
 		headers: ["Name", "Email", "Score"],
 		rows: [
 			["Alice", "alice@example.com", "95"],
 			["Bob", "bob@example.com", "87"],
 		],
-	})
+	})?
 
 	with_file!(
 		"basic.xlsx",
@@ -60,7 +64,7 @@ test_basic! = || {
 
 test_empty! : () => Try({}, _)
 test_empty! = || {
-	xlsx = Xlsx.create({ headers: ["A", "B"], rows: [] })
+	xlsx = text_workbook({ headers: ["A", "B"], rows: [] })?
 
 	with_file!(
 		"empty.xlsx",
@@ -75,14 +79,14 @@ test_empty! = || {
 
 test_special_chars! : () => Try({}, _)
 test_special_chars! = || {
-	xlsx = Xlsx.create({
+	xlsx = text_workbook({
 		headers: ["Text"],
 		rows: [
 			["Hello & goodbye"],
 			["<script>alert('xss')</script>"],
 			["\"quotes\""],
 		],
-	})
+	})?
 
 	with_file!(
 		"special_chars.xlsx",
@@ -100,7 +104,7 @@ test_many_columns! = || {
 	numbers = List.repeat({}, 30).map_with_index(|_, index| (index + 1).to_str())
 	headers = numbers.map(|n| "Col${n}")
 
-	xlsx = Xlsx.create({ headers, rows: [numbers] })
+	xlsx = text_workbook({ headers, rows: [numbers] })?
 
 	with_file!(
 		"many_columns.xlsx",
@@ -117,14 +121,14 @@ test_many_columns! = || {
 
 test_unicode! : () => Try({}, _)
 test_unicode! = || {
-	xlsx = Xlsx.create({
+	xlsx = text_workbook({
 		headers: ["Lang", "Text"],
 		rows: [
 			["Chinese", "你好"],
 			["Arabic", "مرحبا"],
 			["Emoji", "🎉🚀💯"],
 		],
-	})
+	})?
 
 	with_file!(
 		"unicode.xlsx",
@@ -142,7 +146,7 @@ test_many_rows! : () => Try({}, _)
 test_many_rows! = || {
 	rows = List.repeat({}, 500).map_with_index(|_, index| [(index + 1).to_str(), "row"])
 
-	xlsx = Xlsx.create({ headers: ["ID", "Type"], rows })
+	xlsx = text_workbook({ headers: ["ID", "Type"], rows })?
 
 	with_file!(
 		"many_rows.xlsx",
@@ -159,7 +163,7 @@ test_many_rows! = || {
 
 test_control_chars! : () => Try({}, _)
 test_control_chars! = || {
-	xlsx = Xlsx.create({
+	xlsx = text_workbook({
 		headers: ["Log line"],
 		rows: [
 			["bell\u(7) and escape \u(1B)[0m"],
@@ -168,7 +172,7 @@ test_control_chars! = || {
 			["  padded  "],
 			["windows\r\nline ending"],
 		],
-	})
+	})?
 
 	with_file!(
 		"control_chars.xlsx",
@@ -257,7 +261,7 @@ round_trip_libreoffice! = || {
 	# Rows need not be as wide as the headers, or as each other
 	ragged = [[], ["", "", "after two empty cells", "wider than the headers"], ["short"]]
 	rows = values.map(|value| [value, "next to it"]).concat(ragged)
-	xlsx = Xlsx.create({ headers: ["Value", "Neighbour"], rows })
+	xlsx = text_workbook({ headers: ["Value", "Neighbour"], rows })?
 
 	# LibreOffice keeps a line break in a cell as a newline, so that is how a
 	# CRLF comes back. A carriage return on its own survives.
@@ -330,7 +334,7 @@ verify_zip! = |path| {
 verify_structure! : Str => Try({}, _)
 verify_structure! = |path| {
 	listing = unzip!(["-l", path]) ? |err| FailedToListArchive(path, err)
-	required = ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/worksheets/sheet1.xml"]
+	required = ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/styles.xml", "xl/worksheets/sheet1.xml"]
 	missing = required.keep_if(|part| !listing.contains(part))
 	if missing.is_empty() {
 		Ok({})
@@ -343,7 +347,7 @@ verify_structure! = |path| {
 ## strict about the characters XML forbids.
 verify_well_formed! : Str => Try({}, _)
 verify_well_formed! = |path| {
-	parts = ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/worksheets/sheet1.xml"]
+	parts = ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/styles.xml", "xl/worksheets/sheet1.xml"]
 	_ = parts.map_try!(
 		|part| {
 			# unzip reads its member argument as a glob. A `[` goes in a set of its

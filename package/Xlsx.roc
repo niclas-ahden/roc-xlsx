@@ -256,6 +256,7 @@ Xlsx :: [].{
 		worksheets : List(SheetEntry),
 		context : Context,
 		limits : Limits,
+		metadata : Metadata,
 	}.{
 
 		## The worksheets, in workbook order. Chartsheets, dialog sheets and
@@ -349,6 +350,36 @@ Xlsx :: [].{
 			}
 			Ok($rows)
 		}
+
+		## The workbook with this worksheet's rows replaced, ready to save with
+		## [Workbook.to_bytes]. Rows and the cells of each row are in
+		## increasing order; a cell's style is one of the workbook's cell
+		## formats, and its value one Excel can hold, as for [Xlsx.create].
+		##
+		## ```roc
+		## rows = sheet.read_rows()?
+		## edited = sheet.with_rows(rows.map(|row| { ..row, cells: row.cells.drop_first(1) }))?
+		## ```
+		##
+		## The rest of the worksheet stays as it was: column widths, merged
+		## cells, conditional formats and so on. A row keeps the attributes it
+		## had, such as its height. Cells are written from their [Cell]
+		## records, text as inline strings and dates in the workbook's date
+		## system. Formula results elsewhere can be stale once cells change, so
+		## the workbook asks Excel to recalculate when it opens, and its
+		## calculation chain, which Excel rebuilds, is dropped. Every other
+		## part is saved unchanged.
+		with_rows : Sheet, List(Row) -> Try(Workbook, EditError)
+		with_rows = |sheet, replacement| {
+			workbook = sheet.workbook
+			check_rows(sheet.entry.name, replacement, workbook.context.formats.len())?
+			unreadable = |failure| Unreadable(rows_error(failure))
+			part = read_part(workbook.archive, workbook.limits, sheet.entry.part, MaxWorksheetBytes) ? unreadable
+			text = edited_worksheet(part, workbook.limits, replacement, workbook.context.system) ? unreadable
+			edited = workbook.archive.replace(part.path, text)
+			archive = recalculate(edited, workbook.limits, workbook.metadata) ? unreadable
+			Ok({ ..workbook, archive })
+		}
 	}
 
 	## Open a workbook: its sheet list, date system and shared strings.
@@ -361,7 +392,7 @@ Xlsx :: [].{
 	open : List(U8), Limits -> Try(Workbook, OpenError)
 	open = |bytes, limits|
 		match open_parts(bytes, limits) {
-			Ok({ archive, worksheets, context }) => Ok({ archive, worksheets, context, limits })
+			Ok({ archive, worksheets, context, metadata }) => Ok({ archive, worksheets, context, limits, metadata })
 			Err(failure) => Err(open_error(failure))
 		}
 
@@ -369,50 +400,66 @@ Xlsx :: [].{
 	cell_reference : { row : U32, column : U32 } -> Str
 	cell_reference = |coordinate| Coordinate.reference(coordinate)
 
-	## Create an XLSX file from headers and data rows.
-	##
-	## Returns the XLSX file as a byte array that can be written to disk
-	## or served on the fly. The spreadsheet will have a single sheet
-	## named "Sheet1" with the headers in the first row and data in
-	## subsequent rows.
+	## Why a workbook cannot be created. Rows and columns are one-based.
+	CreateError : [
+		NoSheets,
+		InvalidSheetName({ name : Str, problem : [Empty, TooLong, ForbiddenCharacter(Str), EdgeApostrophe, Reserved] }),
+		DuplicateSheetName(Str),
+		UnwritableRow({ sheet : Str, number : U64, reason : [Number] }),
+		UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, TextTooLong, IsoDate] }),
+	]
+
+	## Why rows cannot replace a worksheet's: a row or cell that the file
+	## format or Excel would refuse, or a part the edit has to read that
+	## cannot be read.
+	EditError : [
+		UnwritableRow({ sheet : Str, number : U64, reason : [Number, Order] }),
+		UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, Order, Style, TextTooLong, IsoDate, Formula] }),
+		Unreadable(RowsError),
+	]
+
+	## Create a workbook. Each sheet's rows are lists of values, from
+	## column A and row 1; a `Blank` value leaves its cell out.
 	##
 	## ```roc
-	## bytes = Xlsx.create({ headers: ["A", "B"], rows: [["1", "2"]] })
-	## Path.write_bytes!(Path.utf8("output.xlsx"), bytes)?
+	## bytes = Xlsx.create([{ name: "Scores", rows: [[Text("Name"), Text("Score")], [Text("Alice"), Number(95)]] }])?
 	## ```
 	##
-	## ## Cell values
+	## Dates and times are written as serials in the 1900 date system with a
+	## `yyyy-mm-dd` format, or `yyyy-mm-dd hh:mm:ss` when they have a time
+	## of day; other cells use the default format.
 	##
-	## The writer encodes the supplied text without truncating it.
+	## Sheet names follow Excel's rules: 1 to 31 characters, none of
+	## `: \ / ? * [ ]` or a control character, no apostrophe at either end,
+	## not `History`, and unique without regard to case. A sheet holds at
+	## most 1,048,576 rows and 16,384 columns, and a cell at most 32,767
+	## characters of text. An `IsoDate` is an ISO 8601 date, `2025-02-03`,
+	## or date and time, `2025-02-03T12:45:00`, with an optional fraction of a
+	## second and `Z` or offset.
 	##
-	## - Leading and trailing whitespace and line endings are kept, carriage
-	##   returns included.
-	## - Characters XML cannot express (control characters other than tab and
-	##   newline, and U+FFFE and U+FFFF) are written the way Excel writes
-	##   them, as `_xHHHH_`, which Excel decodes on load.
-	##   Other readers show the sequence literally.
-	##
-	## ## Limitations
-	##
-	## - All cells are stored as strings (no number or date formatting)
-	## - No styling, formulas, or multiple sheets
-	## - Excel opens at most 1,048,576 rows and 16,384 columns per sheet
-	## - Excel limits cell text to 32,767 characters and 253 line feeds
-	create : { headers : List(Str), rows : List(List(Str)) } -> List(U8)
-	create = |{ headers, rows }| {
-		# Generate all XML files
-		sheet = generate_sheet(headers, rows)
-
-		# Create ZIP entries
-		entries = [
-			{ path: "[Content_Types].xml", content: content_types_xml.to_utf8() },
-			{ path: "_rels/.rels", content: rels_xml.to_utf8() },
-			{ path: "xl/workbook.xml", content: workbook_xml.to_utf8() },
-			{ path: "xl/_rels/workbook.xml.rels", content: workbook_rels_xml.to_utf8() },
-			{ path: "xl/worksheets/sheet1.xml", content: sheet.to_utf8() },
-		]
-
-		Archive.create(entries)
+	## Text is written as given, whitespace and line endings included.
+	## Characters XML cannot express (control characters other than tab and
+	## newline, and U+FFFE and U+FFFF) are written as `_xHHHH_`, as Excel
+	## writes and decodes them; other readers show the sequence literally.
+	create : List({ name : Str, rows : List(List(Value)) }) -> Try(List(U8), CreateError)
+	create = |sheets| {
+		if sheets.is_empty() {
+			return Err(NoSheets)
+		}
+		var $names = Set.with_capacity(sheets.len())
+		for sheet in sheets {
+			sheet_name_problem(sheet.name) ? |problem| InvalidSheetName({ name: sheet.name, problem })
+			key = Archive.ascii_lowercase(sheet.name)
+			if $names.contains(key) {
+				return Err(DuplicateSheetName(sheet.name))
+			}
+			$names = $names.insert(key)
+		}
+		var $worksheets = List.with_capacity(sheets.len())
+		for sheet in sheets {
+			$worksheets = $worksheets.append(created_worksheet(sheet.name, sheet.rows)?)
+		}
+		Ok(Archive.create(package_parts(sheets.map(|sheet| sheet.name), $worksheets)))
 	}
 }
 
@@ -677,7 +724,7 @@ SheetEntry : { name : Str, part : Str, visibility : [Visible, Hidden, VeryHidden
 
 Part : { path : Str, text : Str }
 
-open_parts : List(U8), Xlsx.Limits -> Try({ archive : Archive, worksheets : List(SheetEntry), context : Context }, Failure)
+open_parts : List(U8), Xlsx.Limits -> Try({ archive : Archive, worksheets : List(SheetEntry), context : Context, metadata : Metadata }, Failure)
 open_parts = |bytes, limits| {
 	source = Archive.open(bytes, limits.max_entries) ? |error| archive_failure(error, limits)
 	root = read_part(source, limits, "_rels/.rels", MaxMetadataBytes)?
@@ -747,7 +794,8 @@ open_parts = |bytes, limits| {
 	}
 	# Without a stylesheet, the one cell format is the default, General.
 	context = { strings, formats: if (formats.is_empty()) [general_format] else formats, system: date_system }
-	Ok({ archive: source, worksheets, context })
+	metadata = { workbook: workbook_part.path, relationships: workbook_rels.path, calc_chain: calc_chain(workbook_part.path, relationships)? }
+	Ok({ archive: source, worksheets, context, metadata })
 }
 
 
@@ -1851,7 +1899,7 @@ expect {
 
 ## Package and XML limits are reported against the limit and where they were exceeded.
 expect {
-	bytes = Xlsx.create({ headers: ["A"], rows: [] })
+	bytes = Xlsx.create([{ name: "Sheet1", rows: [[Text("A")]] }]) ?? []
 	Xlsx.open(bytes, { max_entries: 4 }).map_ok(|_| {}) == Err(LimitExceeded({ limit: MaxEntries, max: 4, at: Package }))
 		and Xlsx.open(bytes, { max_xml_depth: 1 }).map_ok(|_| {}) == Err(LimitExceeded({ limit: MaxXmlDepth, max: 1, at: Part("_rels/.rels") }))
 		and Xlsx.open([], {}).map_ok(|_| {}) == Err(InvalidArchive(NotZip))
@@ -2106,36 +2154,562 @@ xmlns_spreadsheetml = "http://schemas.openxmlformats.org/spreadsheetml/2006/main
 xmlns_office_document : Str
 xmlns_office_document = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
-## Content type constants
-content_type_relationships : Str
-content_type_relationships = "application/vnd.openxmlformats-package.relationships+xml"
+content_type_prefix : Str
+content_type_prefix = "application/vnd.openxmlformats-officedocument.spreadsheetml"
 
-content_type_xml : Str
-content_type_xml = "application/xml"
+# Excel's limits on a sheet name and on a cell's text, in UTF-16 units.
+max_sheet_name : U64
+max_sheet_name = 31
 
-content_type_sheet_main : Str
-content_type_sheet_main = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+max_cell_text : U64
+max_cell_text = 32_767
 
-content_type_worksheet : Str
-content_type_worksheet = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+# The cell formats of a created workbook: the default, a date, and a date
+# and time.
+created_formats : List(Xlsx.Style)
+created_formats = [{ xf: 0, format: Code("General") }, { xf: 1, format: Code("yyyy-mm-dd") }, { xf: 2, format: Code("yyyy-mm-dd hh:mm:ss") }]
 
-## Create a cell with inline string value
-create_inline_str_cell : Str, Str -> Node
-create_inline_str_cell = |cell_ref, value|
-	Node.element(
-		"c",
-		Dict.from_list([("r", cell_ref), ("t", "inlineStr")]),
+sheet_name_problem : Str -> Try({}, [Empty, TooLong, ForbiddenCharacter(Str), EdgeApostrophe, Reserved])
+sheet_name_problem = |name| {
+	if name.is_empty() {
+		return Err(Empty)
+	}
+	if utf16_length(name) > max_sheet_name {
+		return Err(TooLong)
+	}
+	for byte in name.to_utf8() {
+		if byte < 0x20 or [':', '\\', '/', '?', '*', '[', ']'].contains(byte) {
+			return Err(ForbiddenCharacter(Str.from_utf8_lossy([byte])))
+		}
+	}
+	if name.starts_with("'") or name.ends_with("'") {
+		return Err(EdgeApostrophe)
+	}
+	if Archive.ascii_lowercase(name) == "history" {
+		return Err(Reserved)
+	}
+	Ok({})
+}
+
+# The length Excel counts: UTF-16 code units.
+utf16_length : Str -> U64
+utf16_length = |text|
+	text.to_utf8().fold(0, |count, byte| if byte >= 0xF0 count + 2 else if byte >= 0x80 and byte < 0xC0 count else count + 1)
+
+# YYYY-MM-DD, optionally followed by Thh:mm, seconds, a fraction of a
+# second, and Z or an offset (ISO 8601's extended format).
+is_iso_date : Str -> Bool
+is_iso_date = |text| {
+	bytes = text.to_utf8()
+	digits = |start, count| bytes.len() >= start + count and bytes.sublist({ start, len: count }).all(is_digit)
+	number = |start, count| bytes.sublist({ start, len: count }).fold(0.U32, |n, byte| n * 10 + (byte - '0').to_u32())
+	at = |index| bytes.get(index) ?? 0
+	if !(digits(0, 4) and at(4) == '-' and digits(5, 2) and at(7) == '-' and digits(8, 2)) {
+		return Bool.False
+	}
+	year = number(0, 4)
+	month = number(5, 2)
+	day = number(8, 2)
+	if month < 1 or month > 12 or day < 1 or day > days_in_month(year.to_u16_wrap(), month.to_u8_wrap()).to_u32() {
+		return Bool.False
+	}
+	if bytes.len() == 10 {
+		return Bool.True
+	}
+	if !(at(10) == 'T' and digits(11, 2) and at(13) == ':' and digits(14, 2) and number(11, 2) < 24 and number(14, 2) < 60) {
+		return Bool.False
+	}
+	var $at = 16.U64
+	if at($at) == ':' {
+		if !(digits($at + 1, 2) and number($at + 1, 2) < 60) {
+			return Bool.False
+		}
+		$at = $at + 3
+		if at($at) == '.' {
+			$at = $at + 1
+			start = $at
+			while is_digit(at($at)) and $at < bytes.len() {
+				$at = $at + 1
+			}
+			if $at == start {
+				return Bool.False
+			}
+		}
+	}
+	if $at == bytes.len() {
+		Bool.True
+	} else if at($at) == 'Z' {
+		$at + 1 == bytes.len()
+	} else if at($at) == '+' or at($at) == '-' {
+		$at + 6 == bytes.len() and digits($at + 1, 2) and at($at + 3) == ':' and digits($at + 4, 2) and number($at + 1, 2) < 24 and number($at + 4, 2) < 60
+	} else {
+		Bool.False
+	}
+}
+
+# A cell or a range of cells in A1 notation, as formula ranges are written.
+is_range : Str -> Bool
+is_range = |text|
+	match text.split_first(":") {
+		Ok({ before, after }) => Coordinate.parse(before).is_ok() and Coordinate.parse(after).is_ok()
+		Err(_) => Coordinate.parse(text).is_ok()
+	}
+
+# What a value needs besides its coordinates: text Excel can hold and a
+# well-formed ISO date.
+value_problem : Xlsx.Value -> Try({}, [TextTooLong, IsoDate, ..others])
+value_problem = |value|
+	match value {
+		Text(text) if utf16_length(text) > max_cell_text => Err(TextTooLong)
+		IsoDate(text) if !is_iso_date(text) => Err(IsoDate)
+		_ => Ok({})
+	}
+
+formula_problem : Xlsx.Formula -> Try({}, [Formula, ..others])
+formula_problem = |formula| {
+	valid = match formula {
+		Constant | Formula(_) => Bool.True
+		SharedFormula({ role: Source({ range, .. }), .. }) => is_range(range)
+		SharedFormula({ role: Member, .. }) => Bool.True
+		ArrayFormula({ range, .. }) => is_range(range)
+		DataTableFormula({ range, input }) =>
+			is_range(range)
+				and match input {
+					Row(cell) | Column(cell) => Coordinate.parse(cell).is_ok()
+					RowAndColumn(both) => Coordinate.parse(both.row).is_ok() and Coordinate.parse(both.column).is_ok()
+				}
+	}
+	if valid Ok({}) else Err(Formula)
+}
+
+# A created worksheet: rows of values from A1, blanks left out. Each row is
+# checked and rendered before the next is read, so the XML tree only ever
+# holds one row.
+created_worksheet : Str, List(List(Xlsx.Value)) -> Try(List(U8), [UnwritableRow({ sheet : Str, number : U64, reason : [Number] }), UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, TextTooLong, IsoDate] }), ..others])
+created_worksheet = |sheet, values| {
+	var $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<worksheet xmlns=\"${xmlns_spreadsheetml}\"><sheetData>".to_utf8()
+	var $index = 0.U64
+	for row_values in values {
+		$index = $index + 1
+		var $cells = List.with_capacity(row_values.len())
+		var $column = 0.U64
+		for value in row_values {
+			$column = $column + 1
+			if value != Blank {
+				if $index > Coordinate.max_row.to_u64() {
+					return Err(UnwritableRow({ sheet, number: $index, reason: Number }))
+				}
+				if $column > Coordinate.max_column.to_u64() {
+					return Err(UnwritableCell({ sheet, row: $index, column: $column, reason: Column }))
+				}
+				value_problem(value) ? |reason| UnwritableCell({ sheet, row: $index, column: $column, reason })
+				format = match value {
+					DateTime(date_time) => if (is_whole(date_time.serial().to_f64())) 1 else 2
+					_ => 0
+				}
+				style = created_formats.get(format) ?? { xf: 0, format: Code("General") }
+				$cells = $cells.append({ column: $column.to_u32_wrap(), value, formula: Constant, style })
+			}
+		}
+		if !$cells.is_empty() {
+			$xml = $xml.concat(render_row("", { number: $index.to_u32_wrap(), cells: $cells }, Date1900, []).to_utf8())
+		}
+	}
+	Ok($xml.concat("</sheetData></worksheet>".to_utf8()))
+}
+
+is_whole : F64 -> Bool
+is_whole = |value|
+	match value.floor_to_i64_try() {
+		Ok(whole) => whole.to_f64() == value
+		Err(_) => Bool.False
+	}
+
+# Rows given for an edit: in increasing order within Excel's grid, with
+# formats the workbook has and values Excel can hold.
+check_rows : Str, List(Xlsx.Row), U64 -> Try({}, Xlsx.EditError)
+check_rows = |sheet, rows, format_count| {
+	var $previous = 0.U32
+	for row in rows {
+		number = row.number
+		if number == 0 or number > Coordinate.max_row {
+			return Err(UnwritableRow({ sheet, number: number.to_u64(), reason: Number }))
+		}
+		if number <= $previous {
+			return Err(UnwritableRow({ sheet, number: number.to_u64(), reason: Order }))
+		}
+		$previous = number
+		var $column = 0.U32
+		for cell in row.cells {
+			invalid = |reason| UnwritableCell({ sheet, row: number.to_u64(), column: cell.column.to_u64(), reason })
+			if cell.column == 0 or cell.column > Coordinate.max_column {
+				return Err(invalid(Column))
+			}
+			if cell.column <= $column {
+				return Err(invalid(Order))
+			}
+			$column = cell.column
+			if cell.style.xf_index().to_u64() >= format_count {
+				return Err(invalid(Style))
+			}
+			value_problem(cell.value) ? |reason| invalid(reason)
+			formula_problem(cell.formula) ? |reason| invalid(reason)
+		}
+	}
+	Ok({})
+}
+
+# A sheetData element, rendered a row at a time so that the XML tree only
+# ever holds one row. Element names take the prefix of the worksheet they
+# go into; rows keep the attributes given for their number.
+sheet_data : Str, List(Xlsx.Row), [Date1900, Date1904], Dict(U32, List((Str, Str))) -> List(U8)
+sheet_data = |prefix, rows, system, row_attributes| {
+	var $xml = "<${prefix}sheetData>".to_utf8()
+	for row in rows {
+		$xml = $xml.concat(render_row(prefix, row, system, row_attributes.get(row.number) ?? []).to_utf8())
+	}
+	$xml.concat("</${prefix}sheetData>".to_utf8())
+}
+
+render_row : Str, Xlsx.Row, [Date1900, Date1904], List((Str, Str)) -> Str
+render_row = |prefix, row, system, extra| {
+	attributes = Dict.from_list(extra.prepend(("r", row.number.to_str())))
+	Element.new_lossy("${prefix}row", attributes, row.cells.map(|cell| cell_node(prefix, row.number, cell, system)), Drop).render()
+}
+
+cell_node : Str, U32, Xlsx.Cell, [Date1900, Date1904] -> Node
+cell_node = |prefix, row, cell, system| {
+	element = |local, attributes, children| Node.element("${prefix}${local}", Dict.from_list(attributes), children)
+	value = |text| element("v", [], [cell_text(text)])
+	xf = cell.style.xf_index()
+	located = [("r", Coordinate.reference({ row, column: cell.column }))].concat(if (xf == 0) [] else [("s", xf.to_str())])
+	formula = formula_nodes(prefix, cell.formula)
+	{ kind, content } = match cell.value {
+		Blank => { kind: [], content: [] }
+		# A formula's string result is a cached value; a constant is inline.
+		Text(text) if !formula.is_empty() => { kind: [("t", "str")], content: [value(text)] }
+		# Without xml:space, Excel trims leading and trailing whitespace.
+		Text(text) => { kind: [("t", "inlineStr")], content: [element("is", [], [element("t", [("xml:space", "preserve")], [cell_text(text)])])] }
+		Number(number) => { kind: [], content: [value(number.to_str())] }
+		DateTime(date_time) => { kind: [], content: [value(serial_in(date_time, system))] }
+		Boolean(boolean) => { kind: [("t", "b")], content: [value(if (boolean) "1" else "0")] }
+		Error(error) => { kind: [("t", "e")], content: [value(cell_error_code(error))] }
+		IsoDate(text) => { kind: [("t", "d")], content: [value(text)] }
+	}
+	element("c", located.concat(kind), formula.concat(content))
+}
+
+formula_nodes : Str, Xlsx.Formula -> List(Node)
+formula_nodes = |prefix, formula| {
+	f = |attributes, text| [Node.element("${prefix}f", Dict.from_list(attributes), if (text.is_empty()) [] else [cell_text(text)])]
+	match formula {
+		Constant => []
+		Formula(text) => f([], text)
+		SharedFormula({ group, role: Source({ text, range }) }) => f([("t", "shared"), ("ref", range), ("si", group.to_str())], text)
+		SharedFormula({ group, role: Member }) => f([("t", "shared"), ("si", group.to_str())], "")
+		ArrayFormula({ text, range }) => f([("t", "array"), ("ref", range)], text)
+		DataTableFormula({ range, input }) => {
+			inputs = match input {
+				Row(cell) => [("dtr", "1"), ("r1", cell)]
+				Column(cell) => [("r1", cell)]
+				RowAndColumn(both) => [("dt2D", "1"), ("r1", both.row), ("r2", both.column)]
+			}
+			f([("t", "dataTable"), ("ref", range)].concat(inputs), "")
+		}
+	}
+}
+
+# A serial in the workbook's date system; the systems are 1,462 days apart.
+serial_in : Xlsx.DateTime, [Date1900, Date1904] -> Str
+serial_in = |date_time, system| {
+	serial = date_time.serial()
+	shift = match (date_time.system(), system) {
+		(Date1904, Date1900) => 1462
+		(Date1900, Date1904) => -1462
+		_ => 0
+	}
+	if shift == 0 {
+		serial.to_str()
+	} else {
+		(serial.to_f64() + shift).to_str()
+	}
+}
+
+cell_error_code : Xlsx.CellError -> Str
+cell_error_code = |error|
+	match error {
+		Null => "#NULL!"
+		DivZero => "#DIV/0!"
+		BadValue => "#VALUE!"
+		BadRef => "#REF!"
+		BadName => "#NAME?"
+		BadNum => "#NUM!"
+		NotAvailable => "#N/A"
+		Other(code) => code
+	}
+
+render_document : Str, Dict(Str, Str), List(Node) -> List(U8)
+render_document = |name, attributes, children|
+	match Element.new(name, attributes, children) {
+		Ok(root) => Document.render(root).to_utf8()
+		Err(_) => crash "roc-xlsx bug: a created metadata part is not well-formed"
+	}
+
+# The parts of a created workbook. Names were checked, so every part is
+# well-formed.
+package_parts : List(Str), List(List(U8)) -> List({ path : Str, content : List(U8) })
+package_parts = |names, worksheets| {
+	numbered = names.map_with_index(|name, index| { name, number: (index + 1).to_str() })
+	override = |part, kind| Node.element("Override", Dict.from_list([("PartName", part), ("ContentType", "${content_type_prefix}.${kind}+xml")]), [])
+	relationship = |id, kind, target| Node.element("Relationship", Dict.from_list([("Id", id), ("Type", "${xmlns_office_document}/${kind}"), ("Target", target)]), [])
+	content_types = render_document(
+		"Types",
+		Dict.single("xmlns", xmlns_package),
 		[
-			Node.element(
-				"is",
-				Dict.empty(),
-				[
-					# Without xml:space, Excel trims leading and trailing whitespace
-					Node.element("t", Dict.single("xml:space", "preserve"), [cell_text(value)]),
-				],
-			),
+			Node.element("Default", Dict.from_list([("Extension", "rels"), ("ContentType", "application/vnd.openxmlformats-package.relationships+xml")]), []),
+			Node.element("Default", Dict.from_list([("Extension", "xml"), ("ContentType", "application/xml")]), []),
+			override("/xl/workbook.xml", "sheet.main"),
+			override("/xl/styles.xml", "styles"),
+		].concat(numbered.map(|sheet| override("/xl/worksheets/sheet${sheet.number}.xml", "worksheet"))),
+	)
+	package_rels = render_document("Relationships", Dict.single("xmlns", xmlns_relationships), [relationship("rId1", "officeDocument", "xl/workbook.xml")])
+	workbook = render_document(
+		"workbook",
+		Dict.from_list([("xmlns", xmlns_spreadsheetml), ("xmlns:r", xmlns_office_document)]),
+		[Node.element("sheets", Dict.empty(), numbered.map(|sheet| Node.element("sheet", Dict.from_list([("name", sheet.name), ("sheetId", sheet.number), ("r:id", "rId${sheet.number}")]), [])))],
+	)
+	workbook_rels = render_document(
+		"Relationships",
+		Dict.single("xmlns", xmlns_relationships),
+		numbered
+			.map(|sheet| relationship("rId${sheet.number}", "worksheet", "worksheets/sheet${sheet.number}.xml"))
+			.append(relationship("rId${(names.len() + 1).to_str()}", "styles", "styles.xml")),
+	)
+	[
+		{ path: "[Content_Types].xml", content: content_types },
+		{ path: "_rels/.rels", content: package_rels },
+		{ path: "xl/workbook.xml", content: workbook },
+		{ path: "xl/_rels/workbook.xml.rels", content: workbook_rels },
+		{ path: "xl/styles.xml", content: styles_xml },
+	].concat(worksheets.map_with_index(|content, index| { path: "xl/worksheets/sheet${(index + 1).to_str()}.xml", content }))
+}
+
+# The stylesheet of a created workbook: the parts Excel requires, and the
+# cell formats of created_formats.
+styles_xml : List(U8)
+styles_xml = {
+	e = |name, attributes, children| Node.element(name, Dict.from_list(attributes), children)
+	xf = |id| e("xf", [("numFmtId", id), ("fontId", "0"), ("fillId", "0"), ("borderId", "0"), ("xfId", "0")].concat(if (id == "0") [] else [("applyNumberFormat", "1")]), [])
+	render_document(
+		"styleSheet",
+		Dict.single("xmlns", xmlns_spreadsheetml),
+		[
+			e("numFmts", [("count", "2")], [e("numFmt", [("numFmtId", "164"), ("formatCode", "yyyy-mm-dd")], []), e("numFmt", [("numFmtId", "165"), ("formatCode", "yyyy-mm-dd hh:mm:ss")], [])]),
+			e("fonts", [("count", "1")], [e("font", [], [e("sz", [("val", "11")], []), e("name", [("val", "Calibri")], [])])]),
+			e("fills", [("count", "2")], [e("fill", [], [e("patternFill", [("patternType", "none")], [])]), e("fill", [], [e("patternFill", [("patternType", "gray125")], [])])]),
+			e("borders", [("count", "1")], [e("border", [], ["left", "right", "top", "bottom", "diagonal"].map(|side| e(side, [], [])))]),
+			e("cellStyleXfs", [("count", "1")], [e("xf", [("numFmtId", "0"), ("fontId", "0"), ("fillId", "0"), ("borderId", "0")], [])]),
+			e("cellXfs", [("count", "3")], [xf("0"), xf("164"), xf("165")]),
+			e("cellStyles", [("count", "1")], [e("cellStyle", [("name", "Normal"), ("xfId", "0"), ("builtinId", "0")], [])]),
 		],
 	)
+}
+
+# ── Edits ──
+
+# What an edit needs to know about the workbook beyond its sheets: the
+# parts that record calculation, which an edit makes stale.
+Metadata : { workbook : Str, relationships : Str, calc_chain : [NoChain, Chain({ part : Str, id : Str })] }
+
+# An element of a part, with the source range of its start tag and of the
+# whole element. Elements are recorded to a depth of two below the root.
+Mark : { depth : U64, name : XmlNs.Name, attributes : List(XmlNs.SourceAttribute), start : U64, tag_end : U64, end : U64 }
+
+MarkState : { depth : U64, open : List([Kept(U64), Skipped]), marks : List(Mark), declaration : [NoDeclaration, Declaration({ start : U64, end : U64 })] }
+
+marks : Part, Xlsx.Limits -> Try({ marks : List(Mark), declaration : [NoDeclaration, Declaration({ start : U64, end : U64 })] }, Failure)
+marks = |part, limits| {
+	props : Xml.ReaderProps
+	props = { max_depth: limits.max_xml_depth, max_elements: limits.max_xml_elements, max_attributes: limits.max_xml_attributes }
+	initial : MarkState
+	initial = { depth: 0, open: [], marks: [], declaration: NoDeclaration }
+	read = XmlNs.fold_source(
+		part.text,
+		props,
+		initial,
+		|state, event|
+			match event {
+				Start({ name, attributes, span, empty }) => {
+					kept = state.depth <= 2
+					mark = { depth: state.depth, name, attributes: if (kept) attributes else [], start: span.start, tag_end: span.end, end: span.end }
+					marked = if kept state.marks.append(mark) else state.marks
+					if empty {
+						{ ..state, marks: marked }
+					} else {
+						opened = if kept Kept(state.marks.len()) else Skipped
+						{ ..state, marks: marked, depth: state.depth + 1, open: state.open.append(opened) }
+					}
+				}
+				End(span) => {
+					closed = match state.open.last() {
+						Ok(Kept(index)) =>
+							match state.marks.get(index) {
+								Ok(mark) => state.marks.set(index, { ..mark, end: span.end }) ?? state.marks
+								Err(_) => state.marks
+							}
+						_ => state.marks
+					}
+					{ ..state, marks: closed, depth: state.depth - 1, open: state.open.drop_last(1) }
+				}
+				Declaration(span) => { ..state, declaration: Declaration(span) }
+				_ => state
+			},
+	) ? |error| xml_failure(part.path, error)
+	Ok({ marks: read.marks, declaration: read.declaration })
+}
+
+qualified : XmlNs.Name -> Str
+qualified = |name|
+	match name.prefix {
+		Prefix(prefix) => "${prefix}:${name.local}"
+		Unprefixed => name.local
+	}
+
+name_prefix : XmlNs.Name -> Str
+name_prefix = |name|
+	match name.prefix {
+		Prefix(prefix) => "${prefix}:"
+		Unprefixed => ""
+	}
+
+source_attribute : List(XmlNs.SourceAttribute), Str -> Try(XmlNs.SourceAttribute, [Missing])
+source_attribute = |attributes, local|
+	attributes.find_first(|item| item.name.namespace == NoNamespace and item.name.local == local).map_err(|_| Missing)
+
+# Replace source ranges of a part's text, given in order. A part read from
+# UTF-16 is written back as UTF-8, so its declaration says so.
+splice : Part, [NoDeclaration, Declaration({ start : U64, end : U64 })], List({ start : U64, end : U64, insert : List(U8) }) -> List(U8)
+splice = |part, declaration, edits| {
+	bytes = part.text.to_utf8()
+	declared = match declaration {
+		Declaration(span) if Archive.ascii_lowercase(Str.from_utf8_lossy(bytes.sublist({ start: span.start, len: span.end - span.start }))).contains("utf-16") =>
+			[{ start: span.start, end: span.end, insert: "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>".to_utf8() }]
+		_ => []
+	}
+	var $out = List.with_capacity(bytes.len())
+	var $at = 0.U64
+	for edit in declared.concat(edits) {
+		$out = $out.concat(bytes.sublist({ start: $at, len: edit.start - $at })).concat(edit.insert)
+		$at = edit.end
+	}
+	$out.concat(bytes.sublist({ start: $at, len: bytes.len() - $at }))
+}
+
+# The worksheet's text with its rows replaced. Everything outside the
+# sheetData element stays as it was, but for the dimension element, which
+# would no longer describe the rows. A row keeps the attributes it had in
+# the file, such as its height, except the column span hint.
+edited_worksheet : Part, Xlsx.Limits, List(Xlsx.Row), [Date1900, Date1904] -> Try(List(U8), Failure)
+edited_worksheet = |part, limits, rows, system| {
+	read = marks(part, limits)?
+	grid = read.marks.find_first(|mark| mark.depth == 1 and is_sheet_name(mark.name, "sheetData")) ? |_| InvalidContainer({ part: part.path, name: "sheetData", reason: Missing })
+	var $attributes = Dict.empty()
+	var $previous = 0.U32
+	for mark in read.marks {
+		if mark.depth == 2 and mark.start > grid.start and mark.end <= grid.end and is_sheet_name(mark.name, "row") {
+			number = match source_attribute(mark.attributes, "r") {
+				Ok(item) => xml_index(item.value, U32.from_str) ?? ($previous + 1)
+				Err(_) => $previous + 1
+			}
+			$previous = number
+			kept = mark.attributes
+				.keep_if(|item| !(item.name.namespace == NoNamespace and (item.name.local == "r" or item.name.local == "spans")))
+				.map(|item| (qualified(item.name), item.value))
+			$attributes = $attributes.insert(number, kept)
+		}
+	}
+	data = sheet_data(name_prefix(grid.name), rows, system, $attributes)
+	dimension = read.marks
+		.keep_if(|mark| mark.depth == 1 and is_sheet_name(mark.name, "dimension"))
+		.map(|mark| { start: mark.start, end: mark.end, insert: [] })
+	replaced = { start: grid.start, end: grid.end, insert: data }
+	# CT_Worksheet puts dimension before sheetData.
+	edits = dimension.keep_if(|mark| mark.start < grid.start).append(replaced).concat(dimension.keep_if(|mark| mark.start > grid.end))
+	Ok(splice(part, read.declaration, edits))
+}
+
+# Mark the workbook for recalculation and drop its calculation chain, both
+# stale once cells change. Excel rebuilds the chain.
+recalculate : Archive, Xlsx.Limits, Metadata -> Try(Archive, Failure)
+recalculate = |archive, limits, metadata| {
+	workbook = read_part(archive, limits, metadata.workbook, MaxMetadataBytes)?
+	with_recalc = archive.replace(workbook.path, full_calculation(workbook, limits)?)
+	match metadata.calc_chain {
+		NoChain => Ok(with_recalc)
+		Chain({ part, id }) =>
+			match with_recalc.part_name(part) {
+				Err(_) => Ok(with_recalc)
+				Ok(chain) => {
+					rels = read_part(with_recalc, limits, metadata.relationships, MaxMetadataBytes)?
+					without_rel = without_element(rels, limits, "Relationship", |item| source_attribute(item.attributes, "Id").map_ok(|found| found.value) == Ok(id))?
+					types = read_part(with_recalc, limits, "[Content_Types].xml", MaxMetadataBytes)?
+					target = Archive.ascii_lowercase("/${chain}")
+					without_type = without_element(types, limits, "Override", |item| source_attribute(item.attributes, "PartName").map_ok(|found| Archive.ascii_lowercase(trim_xml_space(found.value))) == Ok(target))?
+					Ok(with_recalc.replace(rels.path, without_rel).replace(types.path, without_type).remove(chain))
+				}
+			}
+	}
+}
+
+# A part's text without the children of its root with the given local
+# name that satisfy the predicate.
+without_element : Part, Xlsx.Limits, Str, (Mark -> Bool) -> Try(List(U8), Failure)
+without_element = |part, limits, local, matches| {
+	read = marks(part, limits)?
+	edits = read.marks
+		.keep_if(|mark| mark.depth == 1 and mark.name.local == local and matches(mark))
+		.map(|mark| { start: mark.start, end: mark.end, insert: [] })
+	Ok(splice(part, read.declaration, edits))
+}
+
+# The workbook part with calcPr asking for a full calculation on load.
+# Missing, calcPr goes where CT_Workbook's sequence puts it, after the
+# elements that precede it.
+full_calculation : Part, Xlsx.Limits -> Try(List(U8), Failure)
+full_calculation = |part, limits| {
+	read = marks(part, limits)?
+	root = read.marks.first() ? |_| UnexpectedRoot({ part: part.path, expected: "workbook" })
+	children = read.marks.keep_if(|mark| mark.depth == 1)
+	edits = match children.find_first(|mark| is_sheet_name(mark.name, "calcPr")) {
+		Ok(calc) =>
+			match source_attribute(calc.attributes, "fullCalcOnLoad") {
+				Ok(item) if ["1", "true"].contains(trim_xml_space(item.value)) => []
+				Ok(item) => [{ start: item.span.start, end: item.span.end, insert: "fullCalcOnLoad=\"1\"".to_utf8() }]
+				Err(_) => {
+					after_name = calc.start + 1 + qualified(calc.name).count_utf8_bytes()
+					[{ start: after_name, end: after_name, insert: " fullCalcOnLoad=\"1\"".to_utf8() }]
+				}
+			}
+		Err(_) => {
+			before = ["fileVersion", "fileSharing", "workbookPr", "workbookProtection", "bookViews", "sheets", "functionGroups", "externalReferences", "definedNames"]
+			at = children.keep_if(|mark| in_family(mark.name, Spreadsheet) and before.contains(mark.name.local)).last().map_ok(|mark| mark.end) ?? root.tag_end
+			[{ start: at, end: at, insert: "<${name_prefix(root.name)}calcPr fullCalcOnLoad=\"1\"/>".to_utf8() }]
+		}
+	}
+	Ok(splice(part, read.declaration, edits))
+}
+
+# The calculation chain the workbook relates to, if any.
+calc_chain : Str, Dict(Str, Relationship) -> Try([NoChain, Chain({ part : Str, id : Str })], Failure)
+calc_chain = |workbook, relationships| {
+	var $found = NoChain
+	for (id, rel) in relationships.to_list() {
+		if is_relationship_type(rel, "calcChain") {
+			$found = Chain({ part: resolve_target(workbook, rel)?, id })
+		}
+	}
+	Ok($found)
+}
 
 ## The text of a cell, encoded the way Excel does so that any string
 ## round-trips.
@@ -2223,260 +2797,6 @@ hex_digit = |n|
 		'A' + (n - 10).to_u8_wrap()
 	}
 
-## [Content_Types].xml, rendered and proven well-formed at compile time
-content_types_xml : Str
-content_types_xml = {
-	Ok(root) = Element.new(
-		"Types",
-		Dict.single("xmlns", xmlns_package),
-		[
-			Node.element("Default", Dict.from_list([("Extension", "rels"), ("ContentType", content_type_relationships)]), []),
-			Node.element("Default", Dict.from_list([("Extension", "xml"), ("ContentType", content_type_xml)]), []),
-			Node.element("Override", Dict.from_list([("PartName", "/xl/workbook.xml"), ("ContentType", content_type_sheet_main)]), []),
-			Node.element("Override", Dict.from_list([("PartName", "/xl/worksheets/sheet1.xml"), ("ContentType", content_type_worksheet)]), []),
-		],
-	)
-
-	Document.render(root)
-}
-
-## _rels/.rels, rendered and proven well-formed at compile time
-rels_xml : Str
-rels_xml = {
-	Ok(root) = Element.new(
-		"Relationships",
-		Dict.single("xmlns", xmlns_relationships),
-		[
-			Node.element(
-				"Relationship",
-				Dict.from_list([
-					("Id", "rId1"),
-					("Type", "${xmlns_office_document}/officeDocument"),
-					("Target", "xl/workbook.xml"),
-				]),
-				[],
-			),
-		],
-	)
-
-	Document.render(root)
-}
-
-## xl/workbook.xml, rendered and proven well-formed at compile time
-workbook_xml : Str
-workbook_xml = {
-	Ok(root) = Element.new(
-		"workbook",
-		Dict.from_list([("xmlns", xmlns_spreadsheetml), ("xmlns:r", xmlns_office_document)]),
-		[
-			Node.element(
-				"sheets",
-				Dict.empty(),
-				[
-					Node.element("sheet", Dict.from_list([("name", "Sheet1"), ("sheetId", "1"), ("r:id", "rId1")]), []),
-				],
-			),
-		],
-	)
-
-	Document.render(root)
-}
-
-## xl/_rels/workbook.xml.rels, rendered and proven well-formed at compile time
-workbook_rels_xml : Str
-workbook_rels_xml = {
-	Ok(root) = Element.new(
-		"Relationships",
-		Dict.single("xmlns", xmlns_relationships),
-		[
-			Node.element(
-				"Relationship",
-				Dict.from_list([
-					("Id", "rId1"),
-					("Type", "${xmlns_office_document}/worksheet"),
-					("Target", "worksheets/sheet1.xml"),
-				]),
-				[],
-			),
-		],
-	)
-
-	Document.render(root)
-}
-
-## Render the worksheet a row at a time. The ZIP compressor takes the
-## complete worksheet bytes, but the XML tree only needs to hold one row.
-generate_sheet : List(Str), List(List(Str)) -> Str
-generate_sheet = |headers, rows| {
-	prefix = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<worksheet xmlns=\"${xmlns_spreadsheetml}\"><sheetData>"
-	var $xml = List.concat(prefix.to_utf8(), render_row("1", headers))
-	var $number = 2.U64
-	for row in rows {
-		$xml = List.concat($xml, render_row($number.to_str(), row))
-		$number = $number + 1
-	}
-	Str.from_utf8_lossy(List.concat($xml, "</sheetData></worksheet>".to_utf8()))
-}
-
-render_row : Str, List(Str) -> List(U8)
-render_row = |number, row|
-	Element.new_lossy("row", Dict.single("r", number), row_cells(number, row), Drop).render().to_utf8()
-
-row_cells : Str, List(Str) -> List(Node)
-row_cells = |number, row|
-	row.map_with_index(|value, index| create_inline_str_cell("${Coordinate.column_letters((index + 1).to_u32_wrap())}${number}", value))
-
-# Create produces non-empty output
-expect Xlsx.create({ headers: ["A"], rows: [] }).len() > 0
-
-# Create with headers and rows produces non-empty output
-expect {
-	bytes = Xlsx.create({
-		headers: ["Name", "Age"],
-		rows: [["Alice", "30"], ["Bob", "25"]],
-	})
-	bytes.len() > 0
-}
-
-# The same input gives the same bytes, so the output can be cached or compared
-expect {
-	input = { headers: ["Name", "Age"], rows: [["Alice", "30"], ["Bob\u(7)", "_x0041_"], []] }
-	Xlsx.create(input) == Xlsx.create(input)
-}
-
-# Rows without headers
-expect {
-	sheet = generate_sheet([], [["a", "b"]])
-	sheet.contains("<row r=\"1\"></row>") and sheet.contains("r=\"B2\"")
-}
-
-# An empty row keeps its number, so the rows after it stay where they were
-expect {
-	sheet = generate_sheet(["A"], [[], ["below"]])
-	sheet.contains("<row r=\"2\"></row>") and sheet.contains("<row r=\"3\"><c r=\"A3\"")
-}
-
-# Generate_sheet includes header cells with correct references
-expect {
-	sheet = generate_sheet(["Name", "Age"], [])
-	# Should contain cell references A1 and B1 for headers
-	sheet.contains("r=\"A1\"") and sheet.contains("r=\"B1\"")
-}
-
-# Generate_sheet includes header values
-expect {
-	sheet = generate_sheet(["Name", "Age"], [])
-	sheet.contains(">Name</t>") and sheet.contains(">Age</t>")
-}
-
-# Generate_sheet includes data rows with correct row numbers
-expect {
-	sheet = generate_sheet(["Name"], [["Alice"], ["Bob"]])
-	# Row 1 is header, rows 2 and 3 are data
-	sheet.contains("r=\"A2\"") and sheet.contains("r=\"A3\"")
-}
-
-# Generate_sheet includes data values
-expect {
-	sheet = generate_sheet(["Name"], [["Alice"], ["Bob"]])
-	sheet.contains(">Alice</t>") and sheet.contains(">Bob</t>")
-}
-
-# Generate_sheet with multiple columns
-expect {
-	sheet = generate_sheet(["A", "B", "C"], [["1", "2", "3"]])
-	sheet.contains("r=\"A2\"")
-		and sheet.contains("r=\"B2\"")
-			and sheet.contains("r=\"C2\"")
-}
-
-# Generate_sheet has XML declaration
-expect {
-	sheet = generate_sheet(["Test"], [])
-	sheet.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
-}
-
-# Generate_sheet has worksheet element with correct namespace
-expect {
-	sheet = generate_sheet(["Test"], [])
-	sheet.contains("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")
-}
-
-# Content types cover both defaults and both overrides
-expect
-	content_types_xml.contains("<Types xmlns=")
-		and content_types_xml.contains("Extension=\"rels\"")
-			and content_types_xml.contains("Extension=\"xml\"")
-
-# The package relationships point at the workbook
-expect rels_xml.contains("Target=\"xl/workbook.xml\"")
-
-# The workbook lists the one sheet
-expect workbook_xml.contains("name=\"Sheet1\"") and workbook_xml.contains("sheetId=\"1\"")
-
-# The workbook relationships point at the worksheet
-expect workbook_rels_xml.contains("Target=\"worksheets/sheet1.xml\"")
-
-# Empty headers and rows still produces valid structure
-expect {
-	sheet = generate_sheet([], [])
-	sheet.contains("<sheetData>") and sheet.contains("</sheetData>")
-}
-
-# Special characters in cell values are escaped
-expect {
-	sheet = generate_sheet(["Test"], [["<script>alert('xss')</script>"]])
-	# The XML should escape < and >
-	sheet.contains("&lt;script&gt;") and sheet.contains("&lt;/script&gt;")
-}
-
-# Ampersand in cell values is escaped
-expect {
-	sheet = generate_sheet(["Company"], [["Ben & Jerry's"]])
-	sheet.contains("Ben &amp; Jerry")
-}
-
-# Cells are marked as inline strings
-expect {
-	sheet = generate_sheet(["Test"], [["Value"]])
-	sheet.contains("t=\"inlineStr\"")
-}
-
-# Unicode characters (emoji, non-ASCII)
-expect {
-	sheet = generate_sheet(["Name"], [["Héllo 世界 🎉"]])
-	sheet.contains("Héllo 世界 🎉")
-}
-
-# Empty string cell values
-expect {
-	sheet = generate_sheet(["A", "B", "C"], [["", "middle", ""]])
-	sheet.contains("<t xml:space=\"preserve\"></t>") and sheet.contains(">middle</t>")
-}
-
-# Every text element asks Excel to keep whitespace as it is
-expect {
-	sheet = generate_sheet(["Notes"], [["Line1\nLine2\nLine3"], ["  padded  "]])
-	sheet.contains("<t xml:space=\"preserve\">Line1\nLine2\nLine3</t>")
-		and sheet.contains("<t xml:space=\"preserve\">  padded  </t>")
-}
-
-# Row with fewer cells than headers (sparse row)
-expect {
-	sheet = generate_sheet(["A", "B", "C"], [["only one"]])
-	# Should still produce valid XML with just one cell
-	sheet.contains(">only one</t>")
-}
-
-# Row with more cells than headers (extra cells)
-expect {
-	sheet = generate_sheet(["A"], [["one", "two", "three"]])
-	# All cells should be included
-	sheet.contains(">one</t>")
-		and sheet.contains(">two</t>")
-			and sheet.contains(">three</t>")
-}
-
 # Cell values without anything to encode come back as they are
 expect cell_text("") == Node.text("")
 expect cell_text("plain text, tabs\tand\nnewlines\n") == Node.text("plain text, tabs\tand\nnewlines\n")
@@ -2529,33 +2849,197 @@ expect cell_text("ends in _x") == Node.text("ends in _x")
 expect cell_text("_x") == Node.text("_x")
 expect cell_text("_x00_x00") == Node.text("_x00_x00")
 
-# Encoded values reach the sheet, so the worksheet is well-formed XML
+# The text of a part of an archive, for checking what was written.
+part_text : List(U8), Str -> Str
+part_text = |bytes, name|
+	match Archive.open(bytes, 64) {
+		Ok(archive) =>
+			match archive.extract(name, 16_777_216) {
+				Ok(found) => Str.from_utf8_lossy(found.content)
+				Err(_) => ""
+			}
+		Err(_) => ""
+	}
+
+## Created cells read back as the values given, sheet by sheet, with dates in date formats.
 expect {
-	sheet = generate_sheet(["Log"], [["line\u(7)"]])
-	sheet.contains(">line_x0007_</t>")
+	tenth = Xlsx.Number.from_dec(0.1)
+	noon = Xlsx.DateTime.from_parts({ year: 2025, month: 2, day: 3, hour: 12 }) ?? crash "a valid date"
+	day = Xlsx.DateTime.from_parts({ year: 1900, month: 2, day: 29 }) ?? crash "a valid date"
+	bytes = Xlsx.create(
+		[
+			{ name: "Values", rows: [[Text("  padded\r\n"), Number(95), Number(tenth), Boolean(Bool.True)], [], [Blank, Error(DivZero), Error(Other("#SPILL!")), IsoDate("2025-02-03T12:45:00Z")], [DateTime(noon), DateTime(day)]] },
+			{ name: "Empty", rows: [] },
+		],
+	)?
+	workbook = Xlsx.open(bytes, {})?
+	rows = workbook.sheet("Values")?.read_rows()?
+	values = rows.map(|row| (row.number, row.cells.map(|cell| (cell.column, cell.value))))
+	formats = rows.last()?.cells.map(|cell| cell.style.number_format())
+	values == [
+		(1, [(1, Text("  padded\r\n")), (2, Number(Xlsx.Number.("95"))), (3, Number(tenth)), (4, Boolean(Bool.True))]),
+		(3, [(2, Error(DivZero)), (3, Error(Other("#SPILL!"))), (4, IsoDate("2025-02-03T12:45:00Z"))]),
+		(4, [(1, DateTime(noon)), (2, DateTime(day))]),
+	]
+		and formats == [Code("yyyy-mm-dd hh:mm:ss"), Code("yyyy-mm-dd")]
+		and workbook.sheets().map(|sheet| sheet.name()) == ["Values", "Empty"]
+		and workbook.sheet("Empty")?.read_rows()? == []
 }
 
-# Rendering one row at a time must agree byte for byte with rendering a
-# single strictly checked XML tree, including cells with escaped characters.
+## Sheet names follow Excel's rules, and the grid and text follow its limits.
 expect {
-	headers = ["Log", "_x0041_"]
-	rows = [["bell\u(7)", "\u(0)\u(1B)\u(FFFE)\u(FFFF)"], ["a\r\nb", "<&>\"'", "extra"], []]
-	row_nodes = rows.prepend(headers).map_with_index(
-		|row, index| {
-			number = (index + 1).to_str()
-			Node.element("row", Dict.single("r", number), row_cells(number, row))
-		},
-	)
-	match Element.new("worksheet", Dict.single("xmlns", xmlns_spreadsheetml), [Node.element("sheetData", Dict.empty(), row_nodes)]) {
-		Ok(checked) => Document.render(checked) == generate_sheet(headers, rows)
+	named = |name| Xlsx.create([{ name, rows: [] }]).map_ok(|_| {})
+	invalid = |name, problem| named(name) == Err(InvalidSheetName({ name, problem }))
+	long_text = Str.repeat("é", 32_767)
+	Xlsx.create([]).map_ok(|_| {}) == Err(NoSheets)
+		and invalid("", Empty)
+		and invalid(Str.repeat("a", 32), TooLong)
+		and named(Str.repeat("😀", 15)).is_ok()
+		and invalid(Str.repeat("😀", 16), TooLong)
+		and invalid("a/b", ForbiddenCharacter("/"))
+		and invalid("tab\t", ForbiddenCharacter("\t"))
+		and invalid("'quoted", EdgeApostrophe)
+		and invalid("HISTORY", Reserved)
+		and named("it's").is_ok()
+		and Xlsx.create([{ name: "Data", rows: [] }, { name: "DATA", rows: [] }]).map_ok(|_| {}) == Err(DuplicateSheetName("DATA"))
+		and Xlsx.create([{ name: "S", rows: [List.repeat(Blank, 16_384).append(Number(1))] }]).map_ok(|_| {}) == Err(UnwritableCell({ sheet: "S", row: 1, column: 16_385, reason: Column }))
+		and Xlsx.create([{ name: "S", rows: [List.repeat(Blank, 16_384).append(Blank)] }]).is_ok()
+		and Xlsx.create([{ name: "S", rows: [[Text(long_text)]] }]).is_ok()
+		and Xlsx.create([{ name: "S", rows: [[Text(long_text.concat("é"))]] }]).map_ok(|_| {}) == Err(UnwritableCell({ sheet: "S", row: 1, column: 1, reason: TextTooLong }))
+		and Xlsx.create([{ name: "S", rows: [[IsoDate("2025-02-30")]] }]).map_ok(|_| {}) == Err(UnwritableCell({ sheet: "S", row: 1, column: 1, reason: IsoDate }))
+}
+
+## ISO dates are dates, or dates and times with optional seconds, fraction and zone.
+expect {
+	valid = ["2025-02-03", "2024-02-29", "2025-02-03T12:45", "2025-02-03T12:45:00", "2025-02-03T12:45:00.125", "2025-02-03T23:59:59Z", "2025-02-03T00:00:00+05:30"]
+	invalid = ["2025-2-03", "2023-02-29", "2025-02-03T24:00", "2025-02-03T12", "2025-02-03T12:45:00.", "2025-02-03 12:45", "2025-02-03T12:45:00+5", "x2025-02-03", ""]
+	valid.all(is_iso_date) and invalid.all(|text| !is_iso_date(text))
+}
+
+## The same input gives the same bytes, so output can be cached or compared.
+expect {
+	sheets = [{ name: "A", rows: [[Text("x"), Number(1)], [Text("bell\u(7)"), Text("_x0041_")]] }]
+	Xlsx.create(sheets) == Xlsx.create(sheets)
+}
+
+## Text XML cannot express is written as Excel's escapes, and is read back as given.
+expect {
+	texts = ["bell\u(7)", "\u(0)\u(1B)\u(FFFE)\u(FFFF)", "a\r\nb", "_x0041_", "<&>\"'", "Héllo 世界 🎉"]
+	bytes = Xlsx.create([{ name: "S", rows: [texts.map(|text| Text(text))] }])?
+	sheet = part_text(bytes, "xl/worksheets/sheet1.xml")
+	read = Xlsx.open(bytes, {})?.sheet("S")?.read_rows()?
+	sheet.contains(">bell_x0007_</t>")
+		and sheet.contains("_x005F_x0041_")
+		and sheet.contains("&lt;&amp;&gt;")
+		and read.first()?.cells.map(|cell| cell.value) == texts.map(|text| Text(text))
+}
+
+## Rendering a row at a time agrees with a strictly checked tree, escapes included.
+expect {
+	cells = [
+		{ column: 1, value: Text("bell\u(7)\u(FFFE)"), formula: Constant, style: { xf: 0, format: Code("General") } },
+		{ column: 3, value: Text("cached"), formula: SharedFormula({ group: 2, role: Source({ text: "A1&\"<\"", range: "C1:C2" }) }), style: { xf: 1, format: Code("0") } },
+		{ column: 4, value: Blank, formula: DataTableFormula({ range: "D1:E2", input: RowAndColumn({ row: "A1", column: "B1" }) }), style: { xf: 0, format: Code("General") } },
+	]
+	nodes = cells.map(|cell| cell_node("x:", 1, cell, Date1900))
+	match Element.new("x:row", Dict.single("r", "1"), nodes) {
+		Ok(checked) => checked.render() == render_row("x:", { number: 1, cells }, Date1900, [])
 		Err(_) => Bool.False
 	}
 }
 
-# A created workbook reads back, and saving it keeps every cell
+# A workbook to edit: a calculation chain, a dimension, a row height and
+# column widths outside the grid, with prefixed spreadsheet elements.
+edit_fixture : Str -> List(U8)
+edit_fixture = |workbook_children| {
+	office = office_rel_ns
+	namespace = sheet_ns
+	Archive.create(
+		[
+			{ path: "[Content_Types].xml", content: "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'><Override PartName='/calc.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml'/><Override PartName='/book.xml' ContentType='x'/></Types>".to_utf8() },
+			{ path: "_rels/.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='r1' Type='${office}/officeDocument' Target='book.xml'/></Relationships>".to_utf8() },
+			{ path: "book.xml", content: "<x:workbook xmlns:x='${namespace}' xmlns:r='${office}'>${workbook_children}</x:workbook>".to_utf8() },
+			{ path: "_rels/book.xml.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='s' Type='${office}/worksheet' Target='s.xml'/><Relationship Id='c' Type='${office}/calcChain' Target='calc.xml'/></Relationships>".to_utf8() },
+			{ path: "calc.xml", content: "<calcChain xmlns='${namespace}'><c r='B1' i='1'/></calcChain>".to_utf8() },
+			{ path: "s.xml", content: "<x:worksheet xmlns:x='${namespace}' xmlns:e='urn:e'><x:dimension ref='A1:B2'/><x:cols><x:col min='1' max='1' width='20'/></x:cols><x:sheetData><x:row r='1' spans='1:2' ht='30' e:custom='k&amp;'><x:c r='A1' t='inlineStr'><x:is><x:t>old</x:t></x:is></x:c><x:c r='B1'><x:f>A1</x:f><x:v>1</x:v></x:c></x:row><x:row r='2'><x:c r='A2'><x:v>2</x:v></x:c></x:row></x:sheetData><x:mergeCells count='1'><x:mergeCell ref='A1:B1'/></x:mergeCells></x:worksheet>".to_utf8() },
+		],
+	)
+}
+
+## An edit replaces the rows, keeping the rest of the worksheet and each row's attributes.
 expect {
-	created = Xlsx.open(Xlsx.create({ headers: ["Name", "Count"], rows: [["élan", "10"]] }), {})?
-	saved = Xlsx.open(created.to_bytes(), {})?
-	rows = created.sheet("Sheet1")?.read_rows()?
-	rows == saved.sheet("sheet1")?.read_rows()? and rows.len() == 2 and saved.sheet("Sheet2").is_err()
+	workbook = Xlsx.open(edit_fixture("<x:sheets><x:sheet name='S' r:id='s'/></x:sheets>"), {})?
+	sheet = workbook.sheet("S")?
+	rows = sheet.read_rows()?
+	row = rows.first()?
+	cell = row.cells.first()?
+	edited = sheet.with_rows([{ ..row, cells: [{ ..cell, value: Text("new") }, { column: 3, value: Number(7), formula: Formula("A1*2"), style: cell.style }] }])?
+	saved = edited.to_bytes()
+	text = part_text(saved, "s.xml")
+	reopened = Xlsx.open(saved, {})?
+	reread = reopened.sheet("S")?.read_rows()?
+	reread.map(|r| (r.number, r.cells.map(|c| (c.column, c.value, c.formula)))) == [(1, [(1, Text("new"), Constant), (3, Number(Xlsx.Number.("7")), Formula("A1*2"))])]
+		and edited.sheet("S")?.read_rows()? == reread
+		and text.starts_with("<x:worksheet xmlns:x='${sheet_ns}' xmlns:e='urn:e'><x:cols><x:col min='1' max='1' width='20'/></x:cols><x:sheetData><x:row r=\"1\" ht=\"30\" e:custom=\"k&amp;\">")
+		and text.ends_with("</x:sheetData><x:mergeCells count='1'><x:mergeCell ref='A1:B1'/></x:mergeCells></x:worksheet>")
+}
+
+## Reading rows and writing them back keeps every cell.
+expect {
+	workbook = Xlsx.open(edit_fixture("<x:sheets><x:sheet name='S' r:id='s'/></x:sheets>"), {})?
+	sheet = workbook.sheet("S")?
+	rows = sheet.read_rows()?
+	edited = sheet.with_rows(rows)?
+	Xlsx.open(edited.to_bytes(), {})?.sheet("S")?.read_rows()? == rows
+}
+
+## An edit drops the calculation chain and asks for recalculation on load.
+expect {
+	children = "<x:workbookPr/><x:sheets><x:sheet name='S' r:id='s'/></x:sheets><x:definedNames/><x:oleSize ref='A1'/>"
+	workbook = Xlsx.open(edit_fixture(children), {})?
+	saved = workbook.sheet("S")?.with_rows([])?.to_bytes()
+	archive = Archive.open(saved, 64)?
+	part_text(saved, "book.xml") == "<x:workbook xmlns:x='${sheet_ns}' xmlns:r='${office_rel_ns}'><x:workbookPr/><x:sheets><x:sheet name='S' r:id='s'/></x:sheets><x:definedNames/><x:calcPr fullCalcOnLoad=\"1\"/><x:oleSize ref='A1'/></x:workbook>"
+		and archive.part_name("calc.xml") == Err(MissingPart("calc.xml"))
+		and !part_text(saved, "_rels/book.xml.rels").contains("calcChain")
+		and !part_text(saved, "[Content_Types].xml").contains("calc.xml")
+		and part_text(saved, "[Content_Types].xml").contains("/book.xml")
+}
+
+## An existing calcPr gains or corrects the flag, and a second edit changes nothing more.
+expect {
+	opened = |children| Xlsx.open(edit_fixture("<x:sheets><x:sheet name='S' r:id='s'/></x:sheets>${children}"), {})
+	book = |children| {
+		workbook = opened(children)?
+		once = workbook.sheet("S")?.with_rows([])?
+		twice = once.sheet("S")?.with_rows([])?
+		Ok((part_text(once.to_bytes(), "book.xml"), part_text(twice.to_bytes(), "book.xml")))
+	}
+	prefix = "<x:workbook xmlns:x='${sheet_ns}' xmlns:r='${office_rel_ns}'><x:sheets><x:sheet name='S' r:id='s'/></x:sheets>"
+	book("<x:calcPr calcId='1'/>") == Ok(("${prefix}<x:calcPr fullCalcOnLoad=\"1\" calcId='1'/></x:workbook>", "${prefix}<x:calcPr fullCalcOnLoad=\"1\" calcId='1'/></x:workbook>"))
+		and book("<x:calcPr fullCalcOnLoad='false'></x:calcPr>") == Ok(("${prefix}<x:calcPr fullCalcOnLoad=\"1\"></x:calcPr></x:workbook>", "${prefix}<x:calcPr fullCalcOnLoad=\"1\"></x:calcPr></x:workbook>"))
+}
+
+## Rows for an edit are checked as the file format and Excel require.
+expect {
+	workbook = Xlsx.open(edit_fixture("<x:sheets><x:sheet name='S' r:id='s'/></x:sheets>"), {})?
+	sheet = workbook.sheet("S")?
+	style = sheet.read_rows()?.first()?.cells.first()?.style
+	cell = |column, value| { column, value, formula: Constant, style }
+	attempt = |rows| sheet.with_rows(rows).map_ok(|_| {})
+	invalid_cell = |row, column, reason| Err(UnwritableCell({ sheet: "S", row, column, reason }))
+	attempt([{ number: 0, cells: [] }]) == Err(UnwritableRow({ sheet: "S", number: 0, reason: Number }))
+		and attempt([{ number: 2, cells: [] }, { number: 2, cells: [] }]) == Err(UnwritableRow({ sheet: "S", number: 2, reason: Order }))
+		and attempt([{ number: 1, cells: [cell(2, Blank), cell(1, Blank)] }]) == invalid_cell(1, 1, Order)
+		and attempt([{ number: 1, cells: [cell(16_385, Blank)] }]) == invalid_cell(1, 16_385, Column)
+		and attempt([{ number: 1, cells: [{ column: 1, value: Blank, formula: Constant, style: { xf: 1, format: Code("General") } }] }]) == invalid_cell(1, 1, Style)
+		and attempt([{ number: 1, cells: [{ column: 1, value: Blank, formula: ArrayFormula({ text: "1", range: "A1:" }), style }] }]) == invalid_cell(1, 1, Formula)
+}
+
+## Dates are written in the workbook's own date system.
+expect {
+	date = Xlsx.DateTime.from_parts({ year: 2000, month: 1, day: 1 }) ?? crash "a valid date"
+	workbook = Xlsx.open(edit_fixture("<x:workbookPr date1904='1'/><x:sheets><x:sheet name='S' r:id='s'/></x:sheets>"), {})?
+	saved = workbook.sheet("S")?.with_rows([{ number: 1, cells: [{ column: 1, value: DateTime(date), formula: Constant, style: { xf: 0, format: Code("General") } }] }])?.to_bytes()
+	part_text(saved, "s.xml").contains("<x:c r=\"A1\"><x:v>35064</x:v></x:c>")
 }
