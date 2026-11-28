@@ -73,9 +73,6 @@ def roc_snapshot(driver, workbook):
     lines = iter(run(driver, "snapshot", workbook).splitlines())
     if next(lines, None) != VERSION:
         raise ValueError(f"{workbook}: incorrect Roc snapshot version")
-    date_header = next(lines, "")
-    if date_header not in ("D\t1900", "D\t1904"):
-        raise ValueError(f"{workbook}: missing or invalid Roc snapshot date system")
     sheets = []
     rows = cells = cell = None
     for line in lines:
@@ -88,14 +85,11 @@ def roc_snapshot(driver, workbook):
                 cells = []
                 rows.append({"number": int(number), "cells": cells})
                 cell = None
-            case ["C", reference, column, style, kind, value] if cells is not None:
-                value = utf8(value)
-                if kind == "blank":
-                    value = None
-                elif kind == "boolean":
-                    value = {"true": True, "false": False}[value]
+            case ["C", reference, column, xf, number_format, kind, value] if cells is not None:
+                value = roc_value(workbook, kind, utf8(value))
                 cell = {
-                    "reference": utf8(reference), "column": int(column), "style": int(style),
+                    "reference": utf8(reference), "column": int(column),
+                    "style": {"xf": int(xf), "format": roc_format(workbook, number_format)},
                     "kind": kind, "value": value, "formula": None,
                 }
                 cells.append(cell)
@@ -103,7 +97,30 @@ def roc_snapshot(driver, workbook):
                 cell["formula"] = roc_formula(workbook, fields)
             case _:
                 raise ValueError(f"{workbook}: malformed or misplaced snapshot record {line!r}")
-    return {"version": VERSION, "date_system": date_header[2:], "sheets": sheets}
+    return {"version": VERSION, "sheets": sheets}
+
+
+def roc_format(workbook, field):
+    match field.split(":", 1):
+        case ["code", code]:
+            return {"code": utf8(code)}
+        case ["builtin", number] if number.isdigit():
+            return {"builtin": int(number)}
+    raise ValueError(f"{workbook}: malformed number format {field!r}")
+
+
+def roc_value(workbook, kind, value):
+    match kind:
+        case "blank":
+            return None
+        case "boolean":
+            return {"true": True, "false": False}[value]
+        case "datetime":
+            match value.split(" "):
+                case [serial, ("1900" | "1904") as system, parts]:
+                    return {"serial": serial, "system": system, "parts": None if parts == "none" else parts}
+            raise ValueError(f"{workbook}: malformed datetime value {value!r}")
+    return value
 
 
 def roc_formula(workbook, fields):
@@ -187,7 +204,7 @@ def csv_rows(path):
 
 
 def calc_data(path):
-    # Ignore storage differences such as numeric spellings and style indexes
+    # Ignore storage differences such as numeric spellings and styles
     # when comparing semantically identical output from different Calc builds.
     sheets = []
     for sheet in snapshot(path)["sheets"]:
@@ -199,6 +216,8 @@ def calc_data(path):
                     continue
                 if kind == "number":
                     value = float(value)
+                elif kind == "datetime":
+                    value = float(value["serial"])
                 formula_text = formula.get("text") if formula is not None else None
                 cells[cell["reference"]] = (kind, value, formula_text)
         sheets.append((sheet["name"], cells))

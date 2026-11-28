@@ -1,14 +1,20 @@
-"""Produce the roc-xlsx-snapshot/2 projection with Python ZIP and ElementTree.
+"""Produce the roc-xlsx-snapshot/3 projection with Python ZIP and ElementTree.
 
 The projection includes worksheets in workbook order, sparse rows and cells,
-typed values including cached results, and typed formulas. Numeric and date
-values keep their OOXML spelling. A formula attribute or type outside the
-formula model is an error rather than an omission.
+each cell's style (its cellXfs index and resolved number format), typed
+values including cached results, and typed formulas. Numeric and ISO date
+values keep their OOXML spelling. A number whose format is a date-time format
+is a datetime, projected with its serial, the workbook's date system and its
+calendar parts (ECMA-376 Part 1, 18.17.4). A formula attribute or type outside
+the formula model, an xf index outside cellXfs, and rows or cells out of
+order are errors rather than omissions.
 Run python3 oracle/snapshot.py WORKBOOK to print the projection as JSON.
 """
 
 import argparse
+from datetime import date
 import json
+import math
 import posixpath
 import re
 from pathlib import Path
@@ -17,7 +23,7 @@ from zipfile import ZipFile
 
 from make_fixtures import OFFICE, PACKAGE, SHEET, STRICT_OFFICE, STRICT_SHEET
 
-VERSION = "roc-xlsx-snapshot/2"
+VERSION = "roc-xlsx-snapshot/3"
 ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 RELATIONSHIP = f"{{{PACKAGE}}}Relationship"
 ESCAPE = re.compile(r"_x([0-9a-fA-F]{4})_")
@@ -25,6 +31,24 @@ CELL_REFERENCE = re.compile(r"([A-Z]+)([1-9][0-9]*)")
 # Calculation hints and the deleted-input flags of data tables are outside
 # the formula model, so they are accepted and not projected.
 FORMULA_ATTRIBUTES = {"t", "ref", "si", "r1", "r2", "dt2D", "dtr", "del1", "del2", "ca", "aca", "bx"}
+# ECMA-376 Part 1, 18.8.30: the built-in formats whose codes the standard fixes.
+BUILTIN_FORMATS = {
+    0: "General", 1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00",
+    9: "0%", 10: "0.00%", 11: "0.00E+00", 12: "# ?/?", 13: "# ??/??",
+    14: "mm-dd-yy", 15: "d-mmm-yy", 16: "d-mmm", 17: "mmm-yy",
+    18: "h:mm AM/PM", 19: "h:mm:ss AM/PM", 20: "h:mm", 21: "h:mm:ss", 22: "m/d/yy h:mm",
+    37: "#,##0 ;(#,##0)", 38: "#,##0 ;[Red](#,##0)",
+    39: "#,##0.00;(#,##0.00)", 40: "#,##0.00;[Red](#,##0.00)",
+    45: "mm:ss", 46: "[h]:mm:ss", 47: "mmss.0", 48: "##0.0E+0", 49: "@",
+}
+# Locale-dependent built-in ids without a fixed code that are date-time formats.
+DATETIME_IDS = {*range(14, 23), *range(27, 37), 45, 47, *range(50, 59)}
+GENERAL = {"code": "General"}
+# xsd:double lexical space, after trimming XML whitespace.
+DOUBLE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?INF|NaN")
+MS_PER_DAY = 86_400_000
+# (epoch for day 0 when no 1900 adjustment applies, exclusive serial limit)
+DATE_SYSTEMS = {"1900": (date(1899, 12, 30), 2958466), "1904": (date(1904, 1, 1), 2957004)}
 
 
 def resolve(source, target):
@@ -71,6 +95,84 @@ def rich_string(container, ns):
     )
 
 
+def first_section(code):
+    """Return the literal-free text and bracket tokens of a code's first section."""
+    kept, brackets, index = [], [], 0
+    while index < len(code):
+        char = code[index]
+        if char == ";":
+            break
+        if char == '"':
+            end = code.find('"', index + 1)
+            index = len(code) if end < 0 else end + 1
+        elif char in "\\_*":
+            index += 2
+        elif char == "[":
+            end = code.find("]", index + 1)
+            brackets.append(code[index + 1:] if end < 0 else code[index + 1:end])
+            index = len(code) if end < 0 else end + 1
+        else:
+            kept.append(char)
+            index += 1
+    return "".join(kept), brackets
+
+
+def is_datetime(number_format):
+    if "builtin" in number_format:
+        return number_format["builtin"] in DATETIME_IDS
+    text, brackets = first_section(number_format["code"])
+    text = text.lower()
+    # An elapsed-time bracket, such as [h] or [mmm], makes a duration.
+    if any(token and token.lower() == token[0].lower() * len(token) and token[0].lower() in "hms" for token in brackets):
+        return False
+    return any(letter in text for letter in "dmyhs") or "am/pm" in text or "a/p" in text
+
+
+def styles(archive, parts, rels):
+    """Return the number format of each cellXfs entry."""
+    targets = typed_targets(rels, "styles")
+    if not targets:
+        return [GENERAL]
+    styles_path, = targets
+    sheet, ns = xml(archive, parts[styles_path.translate(ASCII_LOWER)], "styleSheet")
+    custom = {
+        int(item.attrib["numFmtId"]): decode_text(item.attrib["formatCode"])
+        for item in sheet.findall("s:numFmts/s:numFmt", ns)
+    }
+    formats = []
+    for xf in sheet.findall("s:cellXfs/s:xf", ns):
+        number = int(xf.get("numFmtId", "0"))
+        code = custom.get(number, BUILTIN_FORMATS.get(number))
+        formats.append({"builtin": number} if code is None else {"code": code})
+    return formats or [GENERAL]
+
+
+def date_parts(serial, system):
+    """Calendar parts of a serial date-time (ECMA-376 Part 1, 18.17.4)."""
+    epoch, limit = DATE_SYSTEMS[system]
+    if not 0 <= serial < limit:
+        return None
+    days = math.floor(serial)
+    ms = math.floor((serial - days) * MS_PER_DAY + 0.5)
+    if ms == MS_PER_DAY:
+        ms, days = 0, days + 1
+    if system == "1900" and days < 61:
+        # Day 0 is January 0 and day 60 is the fictitious February 29, 1900.
+        day = {0: "1900-01-00", 60: "1900-02-29"}.get(days)
+        if day is None:
+            day = date.fromordinal(date(1899, 12, 31).toordinal() + days).isoformat()
+    else:
+        ordinal = epoch.toordinal() + days
+        # Rounding can carry the last valid day past 9999-12-31, out of range.
+        if ordinal > date.max.toordinal():
+            return None
+        day = date.fromordinal(ordinal).isoformat()
+    seconds, millis = divmod(ms, 1000)
+    minutes, second = divmod(seconds, 60)
+    hour, minute = divmod(minutes, 60)
+    return f"{day}T{hour:02}:{minute:02}:{second:02}.{millis:03}"
+
+
 def column_number(reference):
     match = CELL_REFERENCE.fullmatch(reference)
     if not match:
@@ -89,7 +191,7 @@ def cell_reference(column, row):
     return f"{letters}{row}"
 
 
-def cell_value(cell, shared, ns):
+def cell_value(cell, shared, ns, number_format, system):
     kind = cell.get("t", "n")
     value = cell.findtext("s:v", namespaces=ns)
     if kind == "inlineStr":
@@ -106,7 +208,11 @@ def cell_value(cell, shared, ns):
         return "text", shared[int(value)]
     if kind == "b":
         return "boolean", {"1": True, "true": True, "0": False, "false": False}[value]
-    return {"n": "number", "e": "error", "d": "date"}[kind], value
+    if kind == "n" and is_datetime(number_format):
+        if not DOUBLE.fullmatch(value):
+            raise ValueError(f"not a numeric cell value: {value!r}")
+        return "datetime", {"serial": value, "system": system, "parts": date_parts(float(value), system)}
+    return {"n": "number", "e": "error", "d": "isodate"}[kind], value
 
 
 def formula(f):
@@ -138,10 +244,13 @@ def formula(f):
             raise ValueError(f"formula type outside the model: {other!r}")
 
 
-def rows(worksheet, shared, ns):
+def rows(worksheet, shared, ns, formats, system):
     row_number = 0
     for row in worksheet.findall("s:sheetData/s:row", ns):
+        previous_row = row_number
         row_number = int(row.get("r", row_number + 1))
+        if row_number <= previous_row:
+            raise ValueError(f"row {row_number} does not follow row {previous_row}")
         column = 0
         cells = []
         for cell in row.findall("s:c", ns):
@@ -150,10 +259,16 @@ def rows(worksheet, shared, ns):
                 column += 1
                 reference = cell_reference(column, row_number)
             else:
+                previous_column = column
                 column = column_number(reference)
-            kind, value = cell_value(cell, shared, ns)
+                if column <= previous_column:
+                    raise ValueError(f"cell {reference} is out of column order")
+            xf = int(cell.get("s", "0"))
+            if not 0 <= xf < len(formats):
+                raise ValueError(f"cell {reference}: style {xf} is outside cellXfs")
+            kind, value = cell_value(cell, shared, ns, formats[xf], system)
             cells.append({
-                "reference": reference, "column": column, "style": int(cell.get("s", "0")),
+                "reference": reference, "column": column, "style": {"xf": xf, "format": formats[xf]},
                 "kind": kind, "value": value, "formula": formula(cell.find("s:f", ns)),
             })
         yield {"number": row_number, "cells": cells}
@@ -176,6 +291,8 @@ def snapshot(path):
             strings_path, = targets
             strings, strings_ns = xml(archive, parts[strings_path.translate(ASCII_LOWER)], "sst")
             shared = [rich_string(item, strings_ns) for item in strings.findall("s:si", strings_ns)]
+        formats = styles(archive, parts, rels)
+        system = "1904" if use_1904 else "1900"
         sheets = []
         for sheet in workbook.findall("s:sheets/s:sheet", ns):
             rel_id = sheet.get(f"{{{OFFICE}}}id") or sheet.attrib[f"{{{STRICT_OFFICE}}}id"]
@@ -186,9 +303,9 @@ def snapshot(path):
             worksheet, sheet_ns = xml(archive, part, "worksheet")
             sheets.append({
                 "name": decode_text(sheet.attrib["name"]), "visibility": sheet.get("state", "visible"),
-                "rows": list(rows(worksheet, shared, sheet_ns)),
+                "rows": list(rows(worksheet, shared, sheet_ns, formats, system)),
             })
-    return {"version": VERSION, "date_system": "1904" if use_1904 else "1900", "sheets": sheets}
+    return {"version": VERSION, "sheets": sheets}
 
 
 def pretty(data):

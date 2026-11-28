@@ -53,12 +53,7 @@ main! = |args| {
 
 snapshot! = |input| {
 	book = Xlsx.open(Path.read_bytes!(input)?, {})?
-	Stdout.line!("roc-xlsx-snapshot/2")?
-	epoch = match book.date_system() {
-		Date1900 => "1900"
-		Date1904 => "1904"
-	}
-	Stdout.line!(str_line(["D", epoch]))?
+	Stdout.line!("roc-xlsx-snapshot/3")?
 	for sheet in book.sheets() {
 		visibility = match sheet.visibility() {
 			Visible => "visible"
@@ -96,10 +91,25 @@ cell_line! = |row, cell| {
 		Number(number) => { kind: "number", value: number.to_str() }
 		Boolean(boolean) => { kind: "boolean", value: if (boolean) "true" else "false" }
 		Error(error) => { kind: "error", value: error_code(error) }
-		IsoDate(text) => { kind: "date", value: text }
+		IsoDate(text) => { kind: "isodate", value: text }
+		DateTime(date_time) => {
+			system = match date_time.system() {
+				Date1900 => "1900"
+				Date1904 => "1904"
+			}
+			parts = match date_time.parts() {
+				Ok(p) => "${pad(p.year.to_u64(), 4)}-${pad(p.month.to_u64(), 2)}-${pad(p.day.to_u64(), 2)}T${pad(p.hour.to_u64(), 2)}:${pad(p.minute.to_u64(), 2)}:${pad(p.second.to_u64(), 2)}.${pad(p.millisecond.to_u64(), 3)}"
+				Err(OutOfRange) => "none"
+			}
+			{ kind: "datetime", value: "${date_time.serial().to_str()} ${system} ${parts}" }
+		}
 	}
 	reference = Xlsx.cell_reference({ row, column: cell.column })
-	Stdout.line!(str_line(["C", hex(reference), cell.column.to_str(), cell.style.xf_index().to_str(), kind, hex(value)]))?
+	format = match cell.style.number_format() {
+		Code(code) => "code:${hex(code)}"
+		Builtin(id) => "builtin:${id.to_str()}"
+	}
+	Stdout.line!(str_line(["C", hex(reference), cell.column.to_str(), cell.style.xf_index().to_str(), format, kind, hex(value)]))?
 	formula = match cell.formula {
 		Constant => []
 		Formula(text) => ["formula", hex(text)]
@@ -120,6 +130,12 @@ cell_line! = |row, cell| {
 	} else {
 		Stdout.line!(str_line(formula.prepend("F")))
 	}
+}
+
+pad : U64, U64 -> Str
+pad = |number, width| {
+	digits = number.to_str()
+	Str.repeat("0", width - digits.count_utf8_bytes().min(width)).concat(digits)
 }
 
 error_code : Xlsx.CellError -> Str

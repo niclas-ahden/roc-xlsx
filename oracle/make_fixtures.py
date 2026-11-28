@@ -107,13 +107,32 @@ def corpus(directory):
     <rPh sb="0" eb="4"><t>phonetic</t></rPh></si>
 </sst>""",
         styles: f"""{XML}<styleSheet xmlns="{SHEET}">
+  <numFmts count="11">
+    <numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>
+    <numFmt numFmtId="165" formatCode="[h]:mm:ss"/>
+    <numFmt numFmtId="166" formatCode="0.00&quot; days&quot;"/>
+    <numFmt numFmtId="167" formatCode="[$€-407]#,##0.00"/>
+    <numFmt numFmtId="168" formatCode="&quot;Date: &quot;\\d yyyy"/>
+    <numFmt numFmtId="169" formatCode="0\\d\\a\\y\\s"/>
+    <numFmt numFmtId="170" formatCode="0.00;yyyy-mm-dd"/>
+    <numFmt numFmtId="171" formatCode="_m0*h"/>
+    <numFmt numFmtId="172" formatCode="[Blue][&lt;100]h:mm"/>
+    <numFmt numFmtId="173" formatCode="[MM]:ss"/>
+    <numFmt numFmtId="4" formatCode="dd/mm"/>
+  </numFmts>
   <fonts count="1"><font><name val="Calibri"/><sz val="11"/></font></fonts>
   <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
   <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="2">
+  <cellXfs count="18">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+"""
+        + "".join(
+            f'    <xf numFmtId="{number}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>\n'
+            for number in (164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 4, 22, 46, 31, 200)
+        )
+        + """    <xf fontId="0" fillId="0" borderId="0" xfId="0"/>
   </cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>""",
@@ -157,6 +176,37 @@ def corpus(directory):
     <c r="C9" t="e"><v> </v></c>
     <c r="D9" t="str"><f>&quot;&quot;</f><v/></c>
     <c r="E9" t="s"><v> +1 </v></c>
+  </row>
+  <row r="10">
+    <c r="A10" s="2"><v>45000</v></c>
+    <c r="B10" s="2"><v>45000.75</v></c>
+    <c r="C10" s="3"><v>1.5</v></c>
+    <c r="D10" s="4"><v>2.5</v></c>
+    <c r="E10" s="5"><v>1234.5</v></c>
+    <c r="F10" s="6"><v>0</v></c>
+    <c r="G10" s="7"><v>3</v></c>
+    <c r="H10" s="8"><v>100</v></c>
+    <c r="I10" s="9"><v>7</v></c>
+    <c r="J10" s="10"><v>0.25</v></c>
+    <c r="K10" s="11"><v>0.0104166666666667</v></c>
+    <c r="L10" s="12"><v>366</v></c>
+    <c r="M10" s="13"><v>0.999999999</v></c>
+    <c r="N10" s="14"><v>1.25</v></c>
+    <c r="O10" s="15"><v>40000</v></c>
+    <c r="P10" s="16"><v>1</v></c>
+    <c r="Q10" s="17"><v>2</v></c>
+  </row>
+  <row r="12">
+    <c r="B12" s="2"><v>-1</v></c>
+    <c r="C12" s="13" t="n"><v> 4.5E1 </v></c>
+    <c r="D12" s="13"><v>2957003.5</v></c>
+    <c r="E12" s="13"><v>2957004</v></c>
+    <c r="F12" s="2" t="s"><v>0</v></c>
+    <c r="G12" s="2"/>
+    <c r="H12" s="13"><f>A10+1</f><v>45001</v></c>
+    <c r="I12" s="13" t="str"><f>TEXT(A10,&quot;yyyy&quot;)</f><v>2027</v></c>
+    <c r="J12" s="2" t="d"><v>2025-02-03</v></c>
+    <c r="K12" s="1"><v>-0.5</v></c>
   </row>"""),
         empty: worksheet(""),
         "custom/opaque.bin": bytes(range(256)),
@@ -214,6 +264,43 @@ def corpus(directory):
         utf16_sheet: BOM_UTF16_LE + worksheet_xml.replace('encoding="UTF-8"', 'encoding="UTF-16"').encode("utf-16-le"),
     }
     write_zip(directory / "utf16.xlsx", utf16)
+
+    # A 1900 workbook around the boundaries of ECMA-376 Part 1, 18.17.4.
+    dates_book = "xl/workbook.xml"
+    dates_sheet = "xl/worksheets/sheet1.xml"
+    dates_styles = "xl/styles.xml"
+    serials = [
+        "0", "0.5", "1", "59", "60", "60.5", "61", "2958465.99999999", "2958466",
+        "45000.9999999999", "59.99999999999", "1E-9",
+    ]
+    dates1900 = {
+        "[Content_Types].xml": content_types(dates_book, [dates_sheet], styles=dates_styles),
+        "_rels/.rels": relationships([("book", "officeDocument", dates_book, "")]),
+        dates_book: (
+            f'{XML}<workbook xmlns="{SHEET}" xmlns:r="{OFFICE}"><workbookPr date1904="false"/><sheets>'
+            '<sheet name="Dates" sheetId="1" r:id="sheet"/></sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": relationships([
+            ("sheet", "worksheet", "worksheets/sheet1.xml", ""),
+            ("styles", "styles", "styles.xml", ""),
+        ]),
+        dates_styles: (
+            f'{XML}<styleSheet xmlns="{SHEET}">'
+            '<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss.000"/></numFmts>'
+            '<cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="22"/><xf numFmtId="164"/></cellXfs>'
+            "</styleSheet>"
+        ),
+        dates_sheet: worksheet(
+            '<row r="1">'
+            + "".join(
+                f'<c r="{chr(ord("A") + index)}1" s="1"><v>{serial}</v></c>'
+                for index, serial in enumerate(serials)
+            )
+            + '</row><row r="2"><c r="A2"><v>45000</v></c><c r="B2" s="0"><v>45000</v></c>'
+            '<c r="C2" s="2"><v>45000.5</v></c><c r="D2" s="2"><v>-0.000001</v></c></row>'
+        ),
+    }
+    write_zip(directory / "dates1900.xlsx", dates1900)
 
 
 if __name__ == "__main__":

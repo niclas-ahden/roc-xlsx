@@ -36,10 +36,10 @@ Xlsx :: [].{
 	Cell : { column : U32, value : Value, formula : Formula, style : Style }
 
 	## A cell's value. A formula cell's value is its stored result, when the
-	## file has one. A date stored as an Excel serial, which is how Excel
-	## stores dates, is a number; only a cell typed as a date holds an ISO
-	## 8601 string.
-	Value : [Blank, Text(Str), Number(Number), Boolean(Bool), Error(CellError), IsoDate(Str)]
+	## file has one. Excel stores a date or time as a number, a serial, with
+	## a date or time number format; such a cell is a `DateTime`. A cell typed
+	## as a date (`t="d"`) holds an ISO 8601 string instead.
+	Value : [Blank, Text(Str), Number(Number), DateTime(DateTime), Boolean(Bool), Error(CellError), IsoDate(Str)]
 
 	## A number as the file spells it, read once when the cell is. Excel
 	## stores every number as a double, so [Number.to_f64] is always exact;
@@ -66,6 +66,82 @@ Xlsx :: [].{
 		## spelled.
 		is_eq : Number, Number -> Bool
 		is_eq = |a, b| a.to_f64() == b.to_f64()
+
+		## A number for a cell. A cell holds a finite double.
+		from_f64 : F64 -> Try(Number, [NotFinite])
+		from_f64 = |value| if value.is_finite() Ok(Number.(value.to_str())) else Err(NotFinite)
+
+		## A number for a cell, spelled as the decimal it is. The cell holds
+		## the nearest double.
+		from_dec : Dec -> Number
+		from_dec = |value| Number.(value.to_str())
+
+		## Parse a number as a worksheet spells one: an `xsd:double` such as
+		## `-6.25E+3`, finite.
+		from_str : Str -> Try(Number, [InvalidNumber])
+		from_str = |text| if is_double(text) Ok(Number.(text)) else Err(InvalidNumber)
+
+		## Number literals, as in `Number(95)` or `Number(0.1)`.
+		from_numeral : Numeral -> Try(Number, [InvalidNumeral(Str)])
+		from_numeral = |numeral| Dec.from_numeral(numeral).map_ok(Number.from_dec)
+	}
+
+	## A date and time as Excel stores it: a serial number of days since
+	## the workbook's epoch, with the time of day as its fraction.
+	##
+	## In the 1900 date system, day 1 is 1900-01-01, and day 60 is
+	## 1900-02-29, which never happened but which Excel and ECMA-376 keep for
+	## compatibility; day 0 is shown as 1900-01-00. In the 1904 date system,
+	## day 0 is 1904-01-01. Either system ends at 9999-12-31.
+	DateTime :: { serial : Number, system : [Date1900, Date1904] }.{
+
+		## The serial as the file stores it.
+		serial : DateTime -> Number
+		serial = |date_time| date_time.serial
+
+		## The epoch the serial counts from, set for the whole workbook.
+		system : DateTime -> [Date1900, Date1904]
+		system = |date_time| date_time.system
+
+		## The calendar date and time of day, to the nearest millisecond.
+		## Fails for a serial before the epoch or after 9999-12-31.
+		parts : DateTime -> Try(DateParts, [OutOfRange])
+		parts = |date_time| serial_parts(date_time.serial.to_f64(), date_time.system)
+
+		## The date and time in the 1900 date system, which new workbooks use.
+		## Fails for a date outside 1900-01-00 to 9999-12-31, or a field out
+		## of its range; 1900-02-29 is day 60.
+		from_parts : DateParts -> Try(DateTime, [OutOfRange])
+		from_parts = |calendar| {
+			stamp = parts_serial(calendar)?
+			Ok({ serial: stamp, system: Date1900 })
+		}
+
+		## Equal when they are the same instant: the same serial in the same
+		## system, or serials 1,462 days apart in the 1904 and 1900 systems.
+		is_eq : DateTime, DateTime -> Bool
+		is_eq = |a, b| serial_1900(a) == serial_1900(b)
+	}
+
+	## A calendar date and time of day. Times default to midnight.
+	DateParts := {
+		year : U16,
+		month : U8,
+		day : U8,
+		hour : U8 ?? 0,
+		minute : U8 ?? 0,
+		second : U8 ?? 0,
+		millisecond : U16 ?? 0,
+	}.{
+		is_eq : DateParts, DateParts -> Bool
+		is_eq = |a, b|
+			a.year == b.year
+				and a.month == b.month
+				and a.day == b.day
+				and a.hour == b.hour
+				and a.minute == b.minute
+				and a.second == b.second
+				and a.millisecond == b.millisecond
 	}
 
 	## An error value Excel shows in a cell. `Other` holds error codes
@@ -89,17 +165,28 @@ Xlsx :: [].{
 		DataTableFormula({ range : Str, input : [Row(Str), Column(Str), RowAndColumn({ row : Str, column : Str })] }),
 	]
 
-	## A cell's formatting, as an index into the workbook's cell formats.
-	## Cells without one use the first format, index 0.
-	Style :: U32.{
+	## A cell's formatting: an index into the stylesheet's cell formats,
+	## `cellXfs`. Cells without one use the first, index 0.
+	Style :: { xf : U32, format : NumberFormat }.{
 
 		## The index of the cell's format in the stylesheet's `cellXfs`.
 		xf_index : Style -> U32
-		xf_index = |Style.(index)| index
+		xf_index = |style| style.xf
 
+		## How the cell's number is shown.
+		number_format : Style -> NumberFormat
+		number_format = |style| style.format
+
+		## Styles are equal when they are the same cell format.
 		is_eq : Style, Style -> Bool
-		is_eq = |Style.(a), Style.(b)| a == b
+		is_eq = |a, b| a.xf == b.xf
 	}
+
+	## A number format. `Code` is a format code such as `0.00` or
+	## `yyyy-mm-dd`, either the workbook's own or one ECMA-376 assigns to a
+	## built-in id. `Builtin` is a built-in id whose code depends on the
+	## locale Excel runs in, such as 5, a currency.
+	NumberFormat : [Code(Str), Builtin(U32)]
 
 	## Limits checked when indexing or inflating workbook parts and reading XML.
 	Limits := {
@@ -129,6 +216,7 @@ Xlsx :: [].{
 		DuplicateRelationship({ part : Str, id : Str }),
 		DuplicateRelationshipType({ part : Str, kind : Str }),
 		InvalidSheet({ part : Str, problem : [MissingName, DuplicateName(Str), MissingRelationshipId(Str), InvalidState({ name : Str, state : Str })] }),
+		InvalidStylesheet({ part : Str, problem : [MissingNumberFormatId, InvalidNumberFormatId(Str), MissingFormatCode(U32)] }),
 	]
 
 	## Why a worksheet's rows cannot be read. A reference or row number is
@@ -166,9 +254,8 @@ Xlsx :: [].{
 	Workbook :: {
 		archive : Archive,
 		worksheets : List(SheetEntry),
-		strings : List(Str),
+		context : Context,
 		limits : Limits,
-		date_system : [Date1900, Date1904],
 	}.{
 
 		## The worksheets, in workbook order. Chartsheets, dialog sheets and
@@ -185,10 +272,6 @@ Xlsx :: [].{
 			entry = workbook.worksheets.get(index) ? |_| SheetNotFound(name)
 			Ok({ workbook, index, entry })
 		}
-
-		## The workbook's epoch for serial dates.
-		date_system : Workbook -> [Date1900, Date1904]
-		date_system = |workbook| workbook.date_system
 
 		## Save the workbook as XLSX bytes. Every part keeps its name and its
 		## compressed payload; the ZIP headers and directory are written
@@ -246,12 +329,12 @@ Xlsx :: [].{
 							match read_part(workbook.archive, workbook.limits, sheet.entry.part, MaxWorksheetBytes) {
 								Ok(part) =>
 									match walker(part, workbook.limits, Spreadsheet, ["worksheet", "sheetData", "row"], WorksheetGrid) {
-										Ok(start) => next_row(workbook.strings, start, 0)
+										Ok(start) => next_row(workbook.context, start, 0)
 										Err(failure) => Ok((Err(rows_error(failure)), Ended))
 									}
 								Err(failure) => Ok((Err(rows_error(failure)), Ended))
 							}
-						Reading({ walker: current, previous }) => next_row(workbook.strings, current, previous)
+						Reading({ walker: current, previous }) => next_row(workbook.context, current, previous)
 						Ended => Err(NoMore)
 					},
 			)
@@ -278,7 +361,7 @@ Xlsx :: [].{
 	open : List(U8), Limits -> Try(Workbook, OpenError)
 	open = |bytes, limits|
 		match open_parts(bytes, limits) {
-			Ok({ archive, worksheets, strings, date_system }) => Ok({ archive, worksheets, strings, limits, date_system })
+			Ok({ archive, worksheets, context }) => Ok({ archive, worksheets, context, limits })
 			Err(failure) => Err(open_error(failure))
 		}
 
@@ -333,12 +416,268 @@ Xlsx :: [].{
 	}
 }
 
+# What reading a worksheet needs from the rest of the workbook.
+Context : { strings : List(Str), formats : List(Format), system : [Date1900, Date1904] }
+
+# A cell format of the stylesheet, reduced to its number format.
+Format : { code : Xlsx.NumberFormat, is_date : Bool }
+
+general_format : Format
+general_format = { code: Code("General"), is_date: Bool.False }
+
+# The number format of each of the stylesheet's cell formats, in order
+# (ECMA-376 Part 1, 18.8.10 and 18.8.30). A workbook's own format codes
+# replace built-in ones with the same id.
+read_formats : Part, Xlsx.Limits -> Try(List(Format), Failure)
+read_formats = |part, limits| {
+	invalid = |problem| InvalidStylesheet({ part: part.path, problem })
+	codes = fold_elements(
+		part,
+		limits,
+		Spreadsheet,
+		["styleSheet", "numFmts", "numFmt"],
+		AnyContainers,
+		Dict.empty(),
+		|known, element| {
+			raw_id = attribute(element.attributes, "numFmtId") ? |_| invalid(MissingNumberFormatId)
+			id = xml_index(raw_id, U32.from_str) ? |_| invalid(InvalidNumberFormatId(raw_id))
+			code = attribute(element.attributes, "formatCode") ? |_| invalid(MissingFormatCode(id))
+			Ok(known.insert(id, decode_xstring(code)))
+		},
+	)?
+	fold_elements(
+		part,
+		limits,
+		Spreadsheet,
+		["styleSheet", "cellXfs", "xf"],
+		AnyContainers,
+		[],
+		|formats, element| {
+			id = match attribute(element.attributes, "numFmtId") {
+				Ok(raw) => xml_index(raw, U32.from_str) ? |_| invalid(InvalidNumberFormatId(raw))
+				Err(_) => 0
+			}
+			format = match codes.get(id) {
+				Ok(code) => { code: Code(code), is_date: is_date_code(code) }
+				Err(_) =>
+					match builtin_code(id) {
+						Ok(code) => { code: Code(code), is_date: is_date_builtin(id) }
+						Err(_) => { code: Builtin(id), is_date: is_date_builtin(id) }
+					}
+			}
+			Ok(formats.append(format))
+		},
+	)
+}
+
+# The format codes ECMA-376 assigns to built-in ids (Part 1, 18.8.30). The
+# other ids below 164 depend on the locale.
+builtin_code : U32 -> Try(Str, [LocaleDependent])
+builtin_code = |id|
+	match id {
+		0 => Ok("General")
+		1 => Ok("0")
+		2 => Ok("0.00")
+		3 => Ok("#,##0")
+		4 => Ok("#,##0.00")
+		9 => Ok("0%")
+		10 => Ok("0.00%")
+		11 => Ok("0.00E+00")
+		12 => Ok("# ?/?")
+		13 => Ok("# ??/??")
+		14 => Ok("mm-dd-yy")
+		15 => Ok("d-mmm-yy")
+		16 => Ok("d-mmm")
+		17 => Ok("mmm-yy")
+		18 => Ok("h:mm AM/PM")
+		19 => Ok("h:mm:ss AM/PM")
+		20 => Ok("h:mm")
+		21 => Ok("h:mm:ss")
+		22 => Ok("m/d/yy h:mm")
+		37 => Ok("#,##0 ;(#,##0)")
+		38 => Ok("#,##0 ;[Red](#,##0)")
+		39 => Ok("#,##0.00;(#,##0.00)")
+		40 => Ok("#,##0.00;[Red](#,##0.00)")
+		45 => Ok("mm:ss")
+		46 => Ok("[h]:mm:ss")
+		47 => Ok("mmss.0")
+		48 => Ok("##0.0E+0")
+		49 => Ok("@")
+		_ => Err(LocaleDependent)
+	}
+
+# Built-in date and time formats, including the locale-dependent East
+# Asian ones. 46 is an elapsed time, a duration rather than a date.
+is_date_builtin : U32 -> Bool
+is_date_builtin = |id| (id >= 14 and id <= 22) or (id >= 27 and id <= 36) or id == 45 or id == 47 or (id >= 50 and id <= 58)
+
+# A format code shows a date or time when the section for positive numbers
+# has a date or time token: d, m, y, h, s, AM/PM or A/P. Quoted text,
+# escaped characters, the character after `_` or `*`, and bracketed tokens
+# such as colours, conditions and locales are not tokens. An elapsed-time
+# bracket such as [h] or [mm] makes the section a duration instead.
+is_date_code : Str -> Bool
+is_date_code = |code| {
+	bytes = code.to_utf8()
+	lower = |byte| if (byte >= 'A' and byte <= 'Z') byte + 32 else byte
+	var $at = 0.U64
+	var $quoted = Bool.False
+	var $date = Bool.False
+	while $at < bytes.len() {
+		byte = bytes.get($at) ?? 0
+		if $quoted {
+			if byte == '"' {
+				$quoted = Bool.False
+			}
+			$at = $at + 1
+		} else if byte == '"' {
+			$quoted = Bool.True
+			$at = $at + 1
+		} else if byte == '\\' or byte == '_' or byte == '*' {
+			$at = $at + 2
+		} else if byte == '[' {
+			var $end = $at + 1
+			while $end < bytes.len() and bytes.get($end) != Ok(']') {
+				$end = $end + 1
+			}
+			token = bytes.sublist({ start: $at + 1, len: $end - $at - 1 }).map(lower)
+			first = token.first() ?? 0
+			if (first == 'h' or first == 'm' or first == 's') and token.all(|letter| letter == first) {
+				return Bool.False
+			}
+			$at = $end + 1
+		} else if byte == ';' {
+			break
+		} else {
+			letter = lower(byte)
+			rest = bytes.sublist({ start: $at, len: 5 }).map(lower)
+			if ['d', 'm', 'y', 'h', 's'].contains(letter) or rest == "am/pm".to_utf8() or rest.sublist({ start: 0, len: 3 }) == "a/p".to_utf8() {
+				$date = Bool.True
+			}
+			$at = $at + 1
+		}
+	}
+	$date
+}
+
+# ECMA-376 Part 1, 18.17.4. Days are counted with Excel's fictitious
+# 1900-02-29 as day 60, and times rounded to the millisecond.
+serial_parts : F64, [Date1900, Date1904] -> Try(Xlsx.DateParts, [OutOfRange])
+serial_parts = |serial, system| {
+	limit = match system {
+		Date1900 => 2_958_466
+		Date1904 => 2_957_004
+	}
+	if !(serial >= 0) or serial >= limit {
+		return Err(OutOfRange)
+	}
+	whole = serial.floor_to_i64_try() ? |_| OutOfRange
+	rounded = ((serial - whole.to_f64()) * 86_400_000 + 0.5).floor_to_i64_try() ? |_| OutOfRange
+	{ days, millis } = if rounded == 86_400_000 { days: whole + 1, millis: 0 } else { days: whole, millis: rounded }
+	time = {
+		hour: (millis // 3_600_000).to_u8_wrap(),
+		minute: ((millis // 60_000) % 60).to_u8_wrap(),
+		second: ((millis // 1000) % 60).to_u8_wrap(),
+		millisecond: (millis % 1000).to_u16_wrap(),
+	}
+	date = match system {
+		Date1900 =>
+			if days == 0 {
+				{ year: 1900, month: 1, day: 0 }
+			} else if days == 60 {
+				{ year: 1900, month: 2, day: 29 }
+			} else if days < 60 {
+				civil_from_days(days - 25_568)
+			} else {
+				civil_from_days(days - 25_569)
+			}
+		Date1904 => civil_from_days(days - 24_107)
+	}
+	if date.year > 9999 {
+		return Err(OutOfRange)
+	}
+	Ok({ year: date.year, month: date.month, day: date.day, hour: time.hour, minute: time.minute, second: time.second, millisecond: time.millisecond })
+}
+
+# The 1900-system serial of a date and time, spelled exactly.
+parts_serial : Xlsx.DateParts -> Try(Xlsx.Number, [OutOfRange])
+parts_serial = |parts| {
+	year = parts.year
+	month = parts.month
+	day = parts.day
+	if parts.hour > 23 or parts.minute > 59 or parts.second > 59 or parts.millisecond > 999 {
+		return Err(OutOfRange)
+	}
+	days =
+		if year == 1900 and month == 1 and day == 0 {
+			0
+		} else if year == 1900 and month == 2 and day == 29 {
+			60
+		} else {
+			if year < 1900 or year > 9999 or month < 1 or month > 12 or day < 1 or day > days_in_month(year, month) {
+				return Err(OutOfRange)
+			}
+			since_epoch = days_from_civil(year, month, day)
+			serial = since_epoch + 25_569
+			if serial < 61 serial - 1 else serial
+		}
+	millis = ((parts.hour.to_u64() * 60 + parts.minute.to_u64()) * 60 + parts.second.to_u64()) * 1000 + parts.millisecond.to_u64()
+	if millis == 0 {
+		Ok(Xlsx.Number.(days.to_str()))
+	} else {
+		Ok(Xlsx.Number.from_dec(days.to_dec() + millis.to_dec() / 86_400_000))
+	}
+}
+
+# A serial in the 1900 system, to compare instants across systems.
+serial_1900 : Xlsx.DateTime -> F64
+serial_1900 = |date_time|
+	match date_time.system() {
+		Date1900 => date_time.serial().to_f64()
+		Date1904 => date_time.serial().to_f64() + 1462
+	}
+
+days_in_month : U16, U8 -> U8
+days_in_month = |year, month|
+	match month {
+		2 => if (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) 29 else 28
+		4 | 6 | 9 | 11 => 30
+		_ => 31
+	}
+
+# Proleptic Gregorian dates and days since 1970-01-01, after Howard
+# Hinnant's chrono-compatible algorithms.
+days_from_civil : U16, U8, U8 -> I64
+days_from_civil = |year, month, day| {
+	y = year.to_i64() - (if month <= 2 1 else 0)
+	era = (if y >= 0 y else y - 399) // 400
+	year_of_era = y - era * 400
+	m = month.to_i64()
+	day_of_year = (153 * (if m > 2 m - 3 else m + 9) + 2) // 5 + day.to_i64() - 1
+	day_of_era = year_of_era * 365 + year_of_era // 4 - year_of_era // 100 + day_of_year
+	era * 146_097 + day_of_era - 719_468
+}
+
+civil_from_days : I64 -> { year : U16, month : U8, day : U8 }
+civil_from_days = |since_epoch| {
+	z = since_epoch + 719_468
+	era = (if z >= 0 z else z - 146_096) // 146_097
+	day_of_era = z - era * 146_097
+	year_of_era = (day_of_era - day_of_era // 1460 + day_of_era // 36_524 - day_of_era // 146_096) // 365
+	day_of_year = day_of_era - (365 * year_of_era + year_of_era // 4 - year_of_era // 100)
+	mp = (5 * day_of_year + 2) // 153
+	day = day_of_year - (153 * mp + 2) // 5 + 1
+	month = if mp < 10 mp + 3 else mp - 9
+	year = year_of_era + era * 400 + (if month <= 2 1 else 0)
+	{ year: year.to_u16_wrap(), month: month.to_u8_wrap(), day: day.to_u8_wrap() }
+}
+
 # A worksheet listed by the workbook, with the name of its part.
 SheetEntry : { name : Str, part : Str, visibility : [Visible, Hidden, VeryHidden] }
 
 Part : { path : Str, text : Str }
 
-open_parts : List(U8), Xlsx.Limits -> Try({ archive : Archive, worksheets : List(SheetEntry), strings : List(Str), date_system : [Date1900, Date1904] }, Failure)
+open_parts : List(U8), Xlsx.Limits -> Try({ archive : Archive, worksheets : List(SheetEntry), context : Context }, Failure)
 open_parts = |bytes, limits| {
 	source = Archive.open(bytes, limits.max_entries) ? |error| archive_failure(error, limits)
 	root = read_part(source, limits, "_rels/.rels", MaxMetadataBytes)?
@@ -398,7 +737,17 @@ open_parts = |bytes, limits| {
 		}
 		Err(_) => []
 	}
-	Ok({ archive: source, worksheets, strings, date_system })
+	formats = match relation_by_type(workbook_rels.path, relationships, "styles")? {
+		Ok(rel) => {
+			path = resolve_target(workbook_part.path, rel)?
+			part = read_part(source, limits, path, MaxMetadataBytes)?
+			read_formats(part, limits)?
+		}
+		Err(_) => []
+	}
+	# Without a stylesheet, the one cell format is the default, General.
+	context = { strings, formats: if (formats.is_empty()) [general_format] else formats, system: date_system }
+	Ok({ archive: source, worksheets, context })
 }
 
 
@@ -522,6 +871,7 @@ Failure : [
 	DuplicateRelationship({ part : Str, id : Str }),
 	DuplicateRelationshipType({ part : Str, kind : Str }),
 	InvalidSheet({ part : Str, problem : [MissingName, DuplicateName(Str), MissingRelationshipId(Str), InvalidState({ name : Str, state : Str })] }),
+	InvalidStylesheet({ part : Str, problem : [MissingNumberFormatId, InvalidNumberFormatId(Str), MissingFormatCode(U32)] }),
 	InvalidContainer({ part : Str, name : Str, reason : [Missing, Duplicate] }),
 	UnsupportedWorksheetMarkup({ part : Str, container : [Worksheet, SheetData, Row(U32), Cell(Str)] }),
 	InvalidRow({ part : Str, number : Str, reason : [Number, Order] }),
@@ -546,6 +896,7 @@ open_error = |failure|
 		DuplicateRelationship(rel) => DuplicateRelationship(rel)
 		DuplicateRelationshipType(rel) => DuplicateRelationshipType(rel)
 		InvalidSheet(sheet) => InvalidSheet(sheet)
+		InvalidStylesheet(problem) => InvalidStylesheet(problem)
 		InvalidContainer(_) | UnsupportedWorksheetMarkup(_) | InvalidRow(_) | InvalidCell(_) =>
 			crash "roc-xlsx bug: reading workbook metadata reported a worksheet error"
 	}
@@ -564,7 +915,7 @@ rows_error = |failure|
 		UnsupportedWorksheetMarkup(markup) => UnsupportedWorksheetMarkup(markup)
 		InvalidRow(row) => InvalidRow(row)
 		InvalidCell(cell) => InvalidCell(cell)
-		DuplicatePart(_) | MissingPart(_) | InvalidPartTarget(_) | MissingWorkbook | MissingRelationship(_) | InvalidRelationship(_) | DuplicateRelationship(_) | DuplicateRelationshipType(_) | InvalidSheet(_) =>
+		DuplicatePart(_) | MissingPart(_) | InvalidPartTarget(_) | MissingWorkbook | MissingRelationship(_) | InvalidRelationship(_) | DuplicateRelationship(_) | DuplicateRelationshipType(_) | InvalidSheet(_) | InvalidStylesheet(_) =>
 			crash "roc-xlsx bug: reading worksheet rows reported a metadata error"
 	}
 
@@ -881,11 +1232,11 @@ fold_elements = |part, limits, family, names, containers, initial, step| {
 # and a failure ends the iteration after it is reported.
 RowState : [Unopened, Reading({ walker : Walker, previous : U32 }), Ended]
 
-next_row : List(Str), Walker, U32 -> Try((Try(Xlsx.Row, Xlsx.RowsError), RowState), [NoMore])
-next_row = |strings, current, previous|
+next_row : Context, Walker, U32 -> Try((Try(Xlsx.Row, Xlsx.RowsError), RowState), [NoMore])
+next_row = |context, current, previous|
 	match walk_next(current) {
 		Ok(Found(element, rest)) =>
-			match read_row(current.part, strings, previous, element) {
+			match read_row(current.part, context, previous, element) {
 				Ok(row) => Ok((Ok(row), Reading({ walker: rest, previous: row.number })))
 				Err(failure) => Ok((Err(rows_error(failure)), Ended))
 			}
@@ -896,8 +1247,8 @@ next_row = |strings, current, previous|
 is_alternate_content : XmlNs.Name -> Bool
 is_alternate_content = |name| name.local == "AlternateContent" and name.namespace == Uri("http://schemas.openxmlformats.org/markup-compatibility/2006")
 
-read_row : Str, List(Str), U32, ElementData -> Try(Xlsx.Row, Failure)
-read_row = |path, strings, previous, row| {
+read_row : Str, Context, U32, ElementData -> Try(Xlsx.Row, Failure)
+read_row = |path, context, previous, row| {
 	number = match attribute(row.attributes, "r") {
 		Ok(raw) => {
 			parsed = xml_index(raw, U32.from_str) ? |_| InvalidRow({ part: path, number: raw, reason: Number })
@@ -923,7 +1274,7 @@ read_row = |path, strings, previous, row| {
 	for child in row.children {
 		match child {
 			Element(element) if is_sheet_name(element.name, "c") => {
-				cell = read_cell(path, strings, number, $column, element)?
+				cell = read_cell(path, context, number, $column, element)?
 				$cells = $cells.append(cell)
 				$column = cell.column
 			}
@@ -934,8 +1285,8 @@ read_row = |path, strings, previous, row| {
 	Ok({ number, cells: $cells })
 }
 
-read_cell : Str, List(Str), U32, U32, ElementData -> Try(Xlsx.Cell, Failure)
-read_cell = |path, strings, row, previous, element| {
+read_cell : Str, Context, U32, U32, ElementData -> Try(Xlsx.Cell, Failure)
+read_cell = |path, context, row, previous, element| {
 	{ reference, column } = match attribute(element.attributes, "r") {
 		Ok(address) => {
 			coordinate = Coordinate.parse(address) ? |_| InvalidCell({ part: path, reference: address, reason: Reference })
@@ -957,10 +1308,12 @@ read_cell = |path, strings, row, previous, element| {
 		}
 	}
 
-	style = match attribute(element.attributes, "s") {
+	xf = match attribute(element.attributes, "s") {
 		Ok(raw) => xml_index(raw, U32.from_str) ? |_| InvalidCell({ part: path, reference, reason: Style })
 		Err(_) => 0
 	}
+	# The index names one of the stylesheet's cell formats (18.3.1.4).
+	format = context.formats.get(xf.to_u64()) ? |_| InvalidCell({ part: path, reference, reason: Style })
 	var $formula = Constant
 	var $raw = Err(Missing)
 	var $inline = ""
@@ -980,8 +1333,8 @@ read_cell = |path, strings, row, previous, element| {
 		}
 	}
 	kind = attribute(element.attributes, "t") ?? "n"
-	value = cell_value(strings, kind, $raw, $inline) ? |reason| InvalidCell({ part: path, reference, reason })
-	Ok({ column, style: Xlsx.Style.(style), value, formula: $formula })
+	value = cell_value(context, format.is_date, kind, $raw, $inline) ? |reason| InvalidCell({ part: path, reference, reason })
+	Ok({ column, style: { xf, format: format.code }, value, formula: $formula })
 }
 
 # The formula types of ST_CellFormulaType. The calculation hints ca, aca
@@ -1027,8 +1380,8 @@ xml_flag = |value|
 		Ok(_) => Err(Invalid)
 	}
 
-cell_value : List(Str), Str, Try(Str, [Missing]), Str -> Try(Xlsx.Value, [Reference, Style, Value, Type, SharedStringIndex, Formula])
-cell_value = |strings, kind, raw, inline| {
+cell_value : Context, Bool, Str, Try(Str, [Missing]), Str -> Try(Xlsx.Value, [Reference, Order, Style, Value, Type, SharedStringIndex, Formula])
+cell_value = |context, is_date, kind, raw, inline| {
 	if kind == "inlineStr" {
 		return Ok(Text(inline))
 	}
@@ -1056,20 +1409,19 @@ cell_value = |strings, kind, raw, inline| {
 			}
 		}
 		"n" => {
-			# Roc's float parser also accepts hexadecimal numbers and digit
-			# separators. Worksheet numeric values use finite decimal doubles.
-			if value.to_utf8().all(|byte| is_digit(byte) or byte == '.' or byte == '+' or byte == '-' or byte == 'e' or byte == 'E') {
-				match F64.from_str(value) {
-					Ok(number) if number.is_finite() => Ok(Number(Xlsx.Number.(value)))
-					_ => Err(Value)
-				}
+			if !is_double(value) {
+				return Err(Value)
+			}
+			number = Xlsx.Number.(value)
+			if is_date {
+				Ok(DateTime({ serial: number, system: context.system }))
 			} else {
-				Err(Value)
+				Ok(Number(number))
 			}
 		}
 		"s" => {
 			index = xml_index(value, U64.from_str) ? |_| SharedStringIndex
-			content = strings.get(index) ? |_| SharedStringIndex
+			content = context.strings.get(index) ? |_| SharedStringIndex
 			Ok(Text(content))
 		}
 		"e" => Ok(Error(cell_error(value)))
@@ -1077,6 +1429,18 @@ cell_value = |strings, kind, raw, inline| {
 		_ => Err(Type)
 	}
 }
+
+# Worksheet numeric values are finite doubles in xsd:double's lexical
+# space. Roc's float parser also accepts hexadecimal numbers and digit
+# separators, so only the characters of a decimal double are let through.
+is_double : Str -> Bool
+is_double = |value|
+	!value.is_empty()
+		and value.to_utf8().all(|byte| is_digit(byte) or byte == '.' or byte == '+' or byte == '-' or byte == 'e' or byte == 'E')
+		and match F64.from_str(value) {
+			Ok(number) => number.is_finite()
+			Err(_) => Bool.False
+		}
 
 cell_error : Str -> Xlsx.CellError
 cell_error = |code|
@@ -1378,16 +1742,16 @@ test_workbook = |body, limits| {
 
 ## Sparse references, typed values, formula caches and rich text are read in file order.
 expect {
-	rows = test_sheet("<s:row r='3'><s:c r='B3' t='b'><s:v>1</s:v></s:c><s:c><s:f t='array' ref='C3'>SUM(1,2)</s:f><s:v>3.0</s:v></s:c></s:row><s:row><s:c t='inlineStr' s='2'><s:is><s:r><s:t> a_x000D_</s:t></s:r><s:rPh sb='0' eb='1'><s:t>ignored</s:t></s:rPh><s:r><s:t>_xD83D__xDE00__x005F_x0042_</s:t></s:r></s:is></s:c></s:row>")?
+	rows = test_sheet("<s:row r='3'><s:c r='B3' t='b'><s:v>1</s:v></s:c><s:c><s:f t='array' ref='C3'>SUM(1,2)</s:f><s:v>3.0</s:v></s:c></s:row><s:row><s:c t='inlineStr' s='0'><s:is><s:r><s:t> a_x000D_</s:t></s:r><s:rPh sb='0' eb='1'><s:t>ignored</s:t></s:rPh><s:r><s:t>_xD83D__xDE00__x005F_x0042_</s:t></s:r></s:is></s:c></s:row>")?
 	rows == [
 		{
 			number: 3,
 			cells: [
-				{ column: 2, style: Xlsx.Style.(0), value: Boolean(Bool.True), formula: Constant },
-				{ column: 3, style: Xlsx.Style.(0), value: Number(Xlsx.Number.("3.0")), formula: ArrayFormula({ text: "SUM(1,2)", range: "C3" }) },
+				{ column: 2, style: { xf: 0, format: Code("General") }, value: Boolean(Bool.True), formula: Constant },
+				{ column: 3, style: { xf: 0, format: Code("General") }, value: Number(Xlsx.Number.("3.0")), formula: ArrayFormula({ text: "SUM(1,2)", range: "C3" }) },
 			],
 		},
-		{ number: 4, cells: [{ column: 1, style: Xlsx.Style.(2), value: Text(" a\r😀_x0042_"), formula: Constant }] },
+		{ number: 4, cells: [{ column: 1, style: { xf: 0, format: Code("General") }, value: Text(" a\r😀_x0042_"), formula: Constant }] },
 	]
 }
 
@@ -1491,6 +1855,119 @@ expect {
 	Xlsx.open(bytes, { max_entries: 4 }).map_ok(|_| {}) == Err(LimitExceeded({ limit: MaxEntries, max: 4, at: Package }))
 		and Xlsx.open(bytes, { max_xml_depth: 1 }).map_ok(|_| {}) == Err(LimitExceeded({ limit: MaxXmlDepth, max: 1, at: Part("_rels/.rels") }))
 		and Xlsx.open([], {}).map_ok(|_| {}) == Err(InvalidArchive(NotZip))
+}
+
+# A workbook with a stylesheet, its own number formats, and one sheet.
+test_styled : Str, Str, Str, [Date1900, Date1904] -> Try(List(Xlsx.Row), [Opened(Xlsx.OpenError), Rows(Xlsx.RowsError)])
+test_styled = |formats, xfs, rows, system| {
+	office = office_rel_ns
+	namespace = sheet_ns
+	properties = match system {
+		Date1900 => ""
+		Date1904 => "<workbookPr date1904='true'/>"
+	}
+	parts = [
+		{ path: "[Content_Types].xml", content: "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'/>".to_utf8() },
+		{ path: "_rels/.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='r1' Type='${office}/officeDocument' Target='book.xml'/></Relationships>".to_utf8() },
+		{ path: "book.xml", content: "<workbook xmlns='${namespace}' xmlns:r='${office}'>${properties}<sheets><sheet name='S' r:id='s'/></sheets></workbook>".to_utf8() },
+		{ path: "_rels/book.xml.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='s' Type='${office}/worksheet' Target='s.xml'/><Relationship Id='t' Type='${office}/styles' Target='styles.xml'/></Relationships>".to_utf8() },
+		{ path: "styles.xml", content: "<styleSheet xmlns='${namespace}'><numFmts>${formats}</numFmts><cellXfs>${xfs}</cellXfs></styleSheet>".to_utf8() },
+		{ path: "s.xml", content: "<worksheet xmlns='${namespace}'><sheetData>${rows}</sheetData></worksheet>".to_utf8() },
+	]
+	workbook = Xlsx.open(Archive.create(parts), {}) ? Opened
+	sheet = workbook.sheet("S") ? |_| Opened(MissingWorkbook)
+	sheet.read_rows().map_err(|error| Rows(error))
+}
+
+## A date or time format makes a number a DateTime; its style resolves the format.
+expect {
+	formats = "<numFmt numFmtId='164' formatCode='yyyy-mm-dd'/><numFmt numFmtId='165' formatCode='[h]:mm'/><numFmt numFmtId='4' formatCode='dd/mm'/>"
+	xfs = "<xf/><xf numFmtId='164'/><xf numFmtId='165'/><xf numFmtId='4'/><xf numFmtId='14'/><xf numFmtId='5'/><xf numFmtId='46'/>"
+	rows = test_styled(formats, xfs, "<row><c><v>1</v></c><c s='1'><v>45000.5</v></c><c s='2'><v>1.5</v></c><c s='3'><v>2</v></c><c s='4' t='s'/><c s='5'><v>3</v></c><c s='6'><v>4</v></c></row>", Date1904)?
+	cells = rows.first()?.cells
+	kinds = cells.map(
+		|cell|
+			match cell.value {
+				DateTime(date_time) => if (date_time.system() == Date1904) "date" else "date1900"
+				Number(_) => "number"
+				Blank => "blank"
+				_ => "other"
+			},
+	)
+	kinds == ["number", "date", "number", "date", "blank", "number", "number"]
+		and cells.map(|cell| cell.style.number_format()) == [Code("General"), Code("yyyy-mm-dd"), Code("[h]:mm"), Code("dd/mm"), Code("mm-dd-yy"), Builtin(5), Code("[h]:mm:ss")]
+		and cells.map(|cell| cell.style.xf_index()) == [0, 1, 2, 3, 4, 5, 6]
+}
+
+## A style index names one of the stylesheet's cell formats, or the default without one.
+expect {
+	invalid = Err(Rows(InvalidCell({ part: "s.xml", reference: "A1", reason: Style })))
+	test_styled("", "<xf/>", "<row><c s='1'/></row>", Date1900) == invalid
+		and test_sheet("<s:row><s:c s='1'/></s:row>") == Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: Style }))
+		and test_styled("<numFmt formatCode='0'/>", "<xf/>", "", Date1900) == Err(Opened(InvalidStylesheet({ part: "styles.xml", problem: MissingNumberFormatId })))
+}
+
+## Date and time tokens count only outside quotes, escapes and brackets, in the first section.
+expect {
+	dates = ["yyyy-mm-dd", "d-mmm", "h:mm AM/PM", "[$-409]mmmm d, yyyy", "[Red]hh:mm", "\\d yyyy", "mm:ss.0", "A/P h", "General;yyyy"]
+	numbers = ["General", "0.00E+00", "0.00\" days\"", "[$€-407]#,##0.00", "[h]:mm:ss", "[MM]:ss", "[hhh]:mm", "0;yyyy", "_m0*h", "0\\d\\a\\y\\s", "@"]
+	dates.all(|code| is_date_code(code) or code == "General;yyyy") and numbers.all(|code| !is_date_code(code)) and !is_date_code("General;yyyy")
+}
+
+## Serials count days from the system's epoch, with 1900-02-29 as day 60.
+expect {
+	at = |serial, system|
+		match serial_parts(serial, system) {
+			Ok(p) => Ok([p.year.to_u64(), p.month.to_u64(), p.day.to_u64(), p.hour.to_u64(), p.minute.to_u64(), p.second.to_u64(), p.millisecond.to_u64()])
+			Err(_) => Err(OutOfRange)
+		}
+	at(0, Date1900) == Ok([1900, 1, 0, 0, 0, 0, 0])
+		and at(0.5, Date1900) == Ok([1900, 1, 0, 12, 0, 0, 0])
+		and at(1, Date1900) == Ok([1900, 1, 1, 0, 0, 0, 0])
+		and at(59, Date1900) == Ok([1900, 2, 28, 0, 0, 0, 0])
+		and at(60, Date1900) == Ok([1900, 2, 29, 0, 0, 0, 0])
+		and at(61, Date1900) == Ok([1900, 3, 1, 0, 0, 0, 0])
+		and at(45000.9999999999, Date1900) == Ok([2023, 3, 16, 0, 0, 0, 0])
+		and at(2958465.99999999, Date1900) == Ok([9999, 12, 31, 23, 59, 59, 999])
+		and at(2958466, Date1900) == Err(OutOfRange)
+		and at(2958465.9999999995, Date1900) == Err(OutOfRange)
+		and at(-1, Date1900) == Err(OutOfRange)
+		and at(0, Date1904) == Ok([1904, 1, 1, 0, 0, 0, 0])
+		and at(40000, Date1904) == Ok([2013, 7, 7, 0, 0, 0, 0])
+		and at(2957003.5, Date1904) == Ok([9999, 12, 31, 12, 0, 0, 0])
+		and at(2957004, Date1904) == Err(OutOfRange)
+}
+
+## A date and time converts to a serial and back, and instants compare across systems.
+expect {
+	samples : List(Xlsx.DateParts)
+	samples = [{ year: 1900, month: 1, day: 0 }, { year: 1900, month: 2, day: 28 }, { year: 1900, month: 2, day: 29 }, { year: 1900, month: 3, day: 1, hour: 6 }, { year: 2024, month: 2, day: 29, hour: 23, minute: 59, second: 59, millisecond: 999 }, { year: 9999, month: 12, day: 31 }]
+	round_trips = samples.all(
+		|calendar|
+			match Xlsx.DateTime.from_parts(calendar) {
+				Ok(date_time) => date_time.parts() == Ok(calendar)
+				Err(_) => Bool.False
+			},
+	)
+	invalid : List(Xlsx.DateParts)
+	invalid = [{ year: 1899, month: 12, day: 31 }, { year: 1901, month: 2, day: 29 }, { year: 2024, month: 13, day: 1 }, { year: 2024, month: 1, day: 1, hour: 24 }, { year: 10000, month: 1, day: 1 }]
+	in_1904 = { serial: Xlsx.Number.("0"), system: Date1904 }
+	round_trips
+		and invalid.all(|calendar| Xlsx.DateTime.from_parts(calendar).map_ok(|_| {}) == Err(OutOfRange))
+		and Xlsx.DateTime.from_parts({ year: 1904, month: 1, day: 1 }) == Ok(in_1904)
+		and Xlsx.DateTime.from_parts({ year: 2000, month: 1, day: 1, hour: 12 }).map_ok(|date_time| date_time.serial().to_str()) == Ok("36526.5")
+}
+
+## Numbers are built from Dec, F64, literals or a worksheet spelling, always finite.
+expect {
+	literal : Xlsx.Number
+	literal = 95
+	Xlsx.Number.from_dec(0.1).to_str() == "0.1"
+		and literal.to_str() == "95.0"
+		and Xlsx.Number.from_f64(1e25).map_ok(Xlsx.Number.to_str) == Ok("1e25")
+		and Xlsx.Number.from_f64(F64.nan).map_ok(|_| {}) == Err(NotFinite)
+		and Xlsx.Number.from_str("-6.25E+3").map_ok(Xlsx.Number.to_dec) == Ok(Ok(-6250))
+		and ["", "0x10", "1_0", "NaN", "1e999", " 1"].all(|text| Xlsx.Number.from_str(text).map_ok(|_| {}) == Err(InvalidNumber))
 }
 
 ## A reference outside Excel's column bounds returns a located error.
