@@ -100,14 +100,25 @@ Archive :: {
 	## original order, with its name and compressed payload unchanged, then
 	## the central directory. ZIP headers are written afresh.
 	chunks : Archive -> Iter(List(U8))
-	chunks = |{ bytes, entries, replaced, removed, .. }| {
-		mode = if (replaced.is_empty() and removed.is_empty()) CopyAll else Edited({ replaced, removed })
+	chunks = |{ bytes, entries, index, replaced, removed }| {
+		mode = if replaced.is_empty() and removed.is_empty() {
+			CopyAll
+		} else {
+			changes = bulk_changes(index, replaced, removed)
+			match changes.last() {
+				Ok(last) => Edited(Positioned({ changes, last: last.at }))
+				Err(_) => Edited(Named({ replaced, removed }))
+			}
+		}
 		Iter.custom(
 			Writing({ at: 0, output: Zip.writer({}) }),
 			Ok(entries.len() - removed.len() + 1),
 			|state| match mode {
 				CopyAll => copied_chunk_step(bytes, entries, state)
-				Edited(edits) => edited_chunk_step(bytes, entries, edits, state)
+				Edited(edits) => match edits {
+					Named(named) => edited_chunk_step(bytes, entries, named, state)
+					Positioned(positioned) => positioned_chunk_step(bytes, entries, positioned, state)
+				}
 			},
 		)
 	}
@@ -273,6 +284,36 @@ edited_chunk_step = |bytes, entries, { replaced, removed }, state|
 			}
 		}
 		Written => Err(NoMore)
+	}
+
+# Resolve at most eight changes up front. Keeping the existing iterator state
+# lets the copy step handle every entry after the final change directly.
+positioned_chunk_step : List(U8), List(Zip.Entry), { changes : List({ at : U64, change : BulkChange }), last : U64 }, ChunkState -> Try((List(U8), ChunkState), [NoMore])
+positioned_chunk_step = |bytes, entries, { changes, last }, state|
+	match state {
+		Writing({ at, output }) if at <= last => {
+			var $at = at
+			for item in changes {
+				if item.at > $at {
+					break
+				}
+				if item.at == $at {
+					match item.change {
+						Removed => {
+							$at = $at + 1
+						}
+						Replacement(content) => {
+							entry = entries.get($at) ?? crash "roc-xlsx bug: missing resolved entry"
+							added = Zip.add(output, Content({ path: entry.path, content })) ?? crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to write one"
+							return Ok((added.chunk, Writing({ at: $at + 1, output: added.writer })))
+						}
+						Unchanged => break
+					}
+				}
+			}
+			copied_chunk_step(bytes, entries, Writing({ at: $at, output }))
+		}
+		_ => copied_chunk_step(bytes, entries, state)
 	}
 
 # Keep the normalized path as the key. Feed common short path lengths to the
@@ -476,6 +517,29 @@ expect {
 	Zip.extract(whole) == Ok(expected)
 		and whole == edited.chunks().fold(List.with_capacity(whole.len()), List.concat)
 		and twice.to_bytes() == twice.chunks().fold([], List.concat)
+}
+
+## Exactly eight edits can skip consecutive, leading and trailing entries.
+expect {
+	parts = [{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() }].concat(
+		List.repeat({}, 9).map_with_index(|_, at| { path: "Part${(at + 1).to_str()}.bin", content: [at.to_u8_wrap()] }),
+	)
+	archive = Archive.open(Archive.create(parts), 20)?
+	removed = ["[content_types].xml", "Part1.bin", "Part2.bin", "Part4.bin", "Part5.bin", "Part8.bin", "Part9.bin"]
+	edited = removed.fold(archive, |state, path| state.remove(path)).replace("pArT3.BIN", [17])
+	expected = Iter.custom(
+		Writing({ at: 0, output: Zip.writer({}) }),
+		Ok(4),
+		|state| edited_chunk_step(edited.bytes, edited.entries, { replaced: edited.replaced, removed: edited.removed }, state),
+	)
+	chunks = edited.chunks()
+	chunks.len_if_known() == Ok(4)
+		and List.from_iter(chunks) == List.from_iter(expected)
+		and Zip.extract(edited.to_bytes())? == [
+			{ path: "Part3.bin", content: [17] },
+			{ path: "Part6.bin", content: [5] },
+			{ path: "Part7.bin", content: [6] },
+		]
 }
 
 ## Larger edit sets retain the original bulk lookup and streaming bytes.
