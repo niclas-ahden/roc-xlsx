@@ -155,8 +155,11 @@ def roc_formula(workbook, fields):
             return {"kind": "shared", "group": int(group)}
         case ["array", text, cells]:
             return {"kind": "array", "text": utf8(text), "range": utf8(cells)}
-        case ["dataTable", cells, *inputs] if inputs and len(inputs) % 2 == 0:
-            named = dict(zip(inputs[::2], map(utf8, inputs[1::2])))
+        case ["dataTable", cells, *inputs] if inputs and len(inputs) % 3 == 0:
+            named = {
+                name: {"cell": utf8(cell), "deleted": {"0": False, "1": True}[deleted]}
+                for name, cell, deleted in zip(inputs[::3], inputs[1::3], inputs[2::3])
+            }
             if set(named) not in ({"row"}, {"column"}, {"row", "column"}):
                 raise ValueError(f"{workbook}: malformed data table inputs {inputs!r}")
             return {"kind": "dataTable", "range": utf8(cells), "input": named}

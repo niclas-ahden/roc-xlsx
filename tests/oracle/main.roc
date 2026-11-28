@@ -118,10 +118,15 @@ cell_line! = |row, cell| {
 		SharedFormula({ group, role: Member }) => ["shared", group.to_str()]
 		ArrayFormula({ text, range }) => ["array", hex(text), hex(range)]
 		DataTableFormula({ range, input }) => {
+			named = |name, input_cell|
+				match input_cell {
+					Cell(text) => [name, hex(text), "0"]
+					Deleted(text) => [name, hex(text), "1"]
+				}
 			inputs = match input {
-				Row(cell_name) => ["row", hex(cell_name)]
-				Column(cell_name) => ["column", hex(cell_name)]
-				RowAndColumn(both) => ["row", hex(both.row), "column", hex(both.column)]
+				Row(input_cell) => named("row", input_cell)
+				Column(input_cell) => named("column", input_cell)
+				RowAndColumn(both) => named("row", both.row).concat(named("column", both.column))
 			}
 			["dataTable", hex(range)].concat(inputs)
 		}

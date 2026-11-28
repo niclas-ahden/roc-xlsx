@@ -156,16 +156,22 @@ Xlsx :: [].{
 	##   the range the group covers; every other cell of the group is a
 	##   `Member` that Excel computes by shifting the source's references.
 	## - An array formula's text is in the top-left cell of its range.
-	## - A data table's cells take their inputs from one or two cells.
+	## - A data table's cells take their inputs from one or two cells, an
+	##   input whose cell was deleted keeping the reference it had.
 	##
-	## Calculation hints such as `ca` are not reported.
+	## Calculation hints, `ca`, `aca` and `bx`, are not reported: they tell
+	## Excel when to recalculate, and an edit has Excel recalculate
+	## everything on load.
 	Formula : [
 		Constant,
 		Formula(Str),
 		SharedFormula({ group : U32, role : [Source({ text : Str, range : Str }), Member] }),
 		ArrayFormula({ text : Str, range : Str }),
-		DataTableFormula({ range : Str, input : [Row(Str), Column(Str), RowAndColumn({ row : Str, column : Str })] }),
+		DataTableFormula({ range : Str, input : [Row(InputCell), Column(InputCell), RowAndColumn({ row : InputCell, column : InputCell })] }),
 	]
+
+	## A data table's input cell, or one that was deleted (`del1`, `del2`).
+	InputCell : [Cell(Str), Deleted(Str)]
 
 	## A cell's formatting: an index into the stylesheet's cell formats,
 	## `cellXfs`. Cells without one use the first, index 0.
@@ -1468,7 +1474,7 @@ read_cell = |path, context, row, previous, element| {
 }
 
 # The formula types of ST_CellFormulaType. The calculation hints ca, aca
-# and bx, and the deleted-input flags of data tables, are not modelled.
+# and bx are not modelled.
 read_formula : ElementData -> Try(Xlsx.Formula, [Invalid])
 read_formula = |node| {
 	# Formula text is an ST_Xstring, escaped as cell text is.
@@ -1487,10 +1493,11 @@ read_formula = |node| {
 		"array" => Ok(ArrayFormula({ text, range: attr("ref")? }))
 		"dataTable" => {
 			range = attr("ref")?
-			first = attr("r1")?
+			input_cell = |reference, deleted| if (deleted) Deleted(reference) else Cell(reference)
+			first = input_cell(attr("r1")?, xml_flag(attr("del1"))?)
 			input =
 				if xml_flag(attr("dt2D"))? {
-					RowAndColumn({ row: first, column: attr("r2")? })
+					RowAndColumn({ row: first, column: input_cell(attr("r2")?, xml_flag(attr("del2"))?) })
 				} else if xml_flag(attr("dtr"))? {
 					Row(first)
 				} else {
@@ -1917,14 +1924,16 @@ expect {
 
 ## Each formula type of the file format has its own tag.
 expect {
-	rows = test_sheet("<s:row><s:c><s:f t='shared' ref=' A1:A2 ' si='0'>B1</s:f></s:c><s:c><s:f t='shared' si=' 0 '/></s:c><s:c><s:f ca='1' t='normal'>NOW()</s:f></s:c><s:c><s:f t='dataTable' ref='D1:E2' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dtr='1' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dt2D='true' r1='A9' r2='B9'/></s:c></s:row>")?
+	rows = test_sheet("<s:row><s:c><s:f t='shared' ref=' A1:A2 ' si='0'>B1</s:f></s:c><s:c><s:f t='shared' si=' 0 '/></s:c><s:c><s:f ca='1' t='normal'>NOW()</s:f></s:c><s:c><s:f t='dataTable' ref='D1:E2' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dtr='1' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dt2D='true' r1='A9' r2='B9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dt2D='1' r1='A9' r2='B9' del2='true'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' r1='A9' del1='1'/></s:c></s:row>")?
 	rows.first()?.cells.map(|cell| cell.formula) == [
 		SharedFormula({ group: 0, role: Source({ text: "B1", range: "A1:A2" }) }),
 		SharedFormula({ group: 0, role: Member }),
 		Formula("NOW()"),
-		DataTableFormula({ range: "D1:E2", input: Column("A9") }),
-		DataTableFormula({ range: "D1:E2", input: Row("A9") }),
-		DataTableFormula({ range: "D1:E2", input: RowAndColumn({ row: "A9", column: "B9" }) }),
+		DataTableFormula({ range: "D1:E2", input: Column(Cell("A9")) }),
+		DataTableFormula({ range: "D1:E2", input: Row(Cell("A9")) }),
+		DataTableFormula({ range: "D1:E2", input: RowAndColumn({ row: Cell("A9"), column: Cell("B9") }) }),
+		DataTableFormula({ range: "D1:E2", input: RowAndColumn({ row: Cell("A9"), column: Deleted("B9") }) }),
+		DataTableFormula({ range: "D1:E2", input: Column(Deleted("A9")) }),
 	]
 }
 
@@ -2418,6 +2427,12 @@ value_problem = |value|
 		_ => Ok({})
 	}
 
+is_input : Xlsx.InputCell -> Bool
+is_input = |cell|
+	match cell {
+		Cell(text) | Deleted(text) => Coordinate.parse(text).is_ok()
+	}
+
 formula_problem : Xlsx.Formula -> Try({}, [Formula, ..others])
 formula_problem = |formula| {
 	valid = match formula {
@@ -2428,8 +2443,8 @@ formula_problem = |formula| {
 		DataTableFormula({ range, input }) =>
 			is_range(range)
 				and match input {
-					Row(cell) | Column(cell) => Coordinate.parse(cell).is_ok()
-					RowAndColumn(both) => Coordinate.parse(both.row).is_ok() and Coordinate.parse(both.column).is_ok()
+					Row(cell) | Column(cell) => is_input(cell)
+					RowAndColumn(both) => is_input(both.row) and is_input(both.column)
 				}
 	}
 	if (valid) Ok({}) else Err(Formula)
@@ -2562,10 +2577,15 @@ formula_nodes = |prefix, formula| {
 		SharedFormula({ group, role: Member }) => f([("t", "shared"), ("si", group.to_str())], "")
 		ArrayFormula({ text, range }) => f([("t", "array"), ("ref", range)], text)
 		DataTableFormula({ range, input }) => {
+			input_attributes = |cell, reference, deleted|
+				match cell {
+					Cell(text) => [(reference, text)]
+					Deleted(text) => [(reference, text), (deleted, "1")]
+				}
 			inputs = match input {
-				Row(cell) => [("dtr", "1"), ("r1", cell)]
-				Column(cell) => [("r1", cell)]
-				RowAndColumn(both) => [("dt2D", "1"), ("r1", both.row), ("r2", both.column)]
+				Row(cell) => [("dtr", "1")].concat(input_attributes(cell, "r1", "del1"))
+				Column(cell) => input_attributes(cell, "r1", "del1")
+				RowAndColumn(both) => [("dt2D", "1")].concat(input_attributes(both.row, "r1", "del1")).concat(input_attributes(both.column, "r2", "del2"))
 			}
 			f([("t", "dataTable"), ("ref", range)].concat(inputs), "")
 		}
@@ -3132,7 +3152,7 @@ expect {
 	cells = [
 		{ column: 1, value: Text("bell\u(7)\u(FFFE)"), formula: Constant, style: { xf: 0, format: Code("General") } },
 		{ column: 3, value: Text("cached"), formula: SharedFormula({ group: 2, role: Source({ text: "A1&\"<\"", range: "C1:C2" }) }), style: { xf: 1, format: Code("0") } },
-		{ column: 4, value: Blank, formula: DataTableFormula({ range: "D1:E2", input: RowAndColumn({ row: "A1", column: "B1" }) }), style: { xf: 0, format: Code("General") } },
+		{ column: 4, value: Blank, formula: DataTableFormula({ range: "D1:E2", input: RowAndColumn({ row: Cell("A1"), column: Deleted("B1") }) }), style: { xf: 0, format: Code("General") } },
 	]
 	nodes = cells.map(|cell| cell_node("x:", 1, cell, Date1900))
 	match Element.new("x:row", Dict.single("r", "1"), nodes) {

@@ -1361,9 +1361,9 @@ gen_formula = |reader| {
 		2 => { formula: SharedFormula({ group, role: Source({ text, range: range.text }) }), valid: range.valid }
 		3 => { formula: SharedFormula({ group, role: Member }), valid: Bool.True }
 		4 => { formula: ArrayFormula({ text, range: range.text }), valid: range.valid }
-		5 => { formula: DataTableFormula({ range: range.text, input: Row(a.text) }), valid: range.valid and a.valid }
-		6 => { formula: DataTableFormula({ range: range.text, input: Column(a.text) }), valid: range.valid and a.valid }
-		_ => { formula: DataTableFormula({ range: range.text, input: RowAndColumn({ row: a.text, column: b.text }) }), valid: range.valid and a.valid and b.valid }
+		5 => { formula: DataTableFormula({ range: range.text, input: Row(Cell(a.text)) }), valid: range.valid and a.valid }
+		6 => { formula: DataTableFormula({ range: range.text, input: Column(Deleted(a.text)) }), valid: range.valid and a.valid }
+		_ => { formula: DataTableFormula({ range: range.text, input: RowAndColumn({ row: Cell(a.text), column: Deleted(b.text) }) }), valid: range.valid and a.valid and b.valid }
 	}
 	(r5, formula)
 }
@@ -1572,7 +1572,7 @@ declared_edit = [
 	InsertCell({ row: 2, column: After(1), value: Text("new"), formula: { formula: ArrayFormula({ text: "A1:A2*2", range: "D4:E5" }), valid: Bool.True }, style: Pool(0), appended: Bool.False }),
 	SetValue({ row: 1, cell: 1, value: Decimal(42) }),
 	SetFormula({ row: 1, cell: 0, formula: { formula: SharedFormula({ group: 0, role: Source({ text: "B2*2", range: "A2:A9" }) }), valid: Bool.True } }),
-	SetFormula({ row: 0, cell: 2, formula: { formula: DataTableFormula({ range: "C1:C4", input: RowAndColumn({ row: "A1", column: "B1" }) }), valid: Bool.True } }),
+	SetFormula({ row: 0, cell: 2, formula: { formula: DataTableFormula({ range: "C1:C4", input: RowAndColumn({ row: Cell("A1"), column: Cell("B1") }) }), valid: Bool.True } }),
 	SetStyle({ row: 0, cell: 0, style: Pool(2) }),
 	DeleteCell({ row: 0, cell: 1 }),
 ]

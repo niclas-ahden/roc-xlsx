@@ -28,8 +28,8 @@ ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstu
 RELATIONSHIP = f"{{{PACKAGE}}}Relationship"
 ESCAPE = re.compile(r"_x([0-9a-fA-F]{4})_")
 CELL_REFERENCE = re.compile(r"([A-Z]+)([1-9][0-9]*)")
-# Calculation hints and the deleted-input flags of data tables are outside
-# the formula model, so they are accepted and not projected.
+# Calculation hints are outside the formula model, so they are accepted and
+# not projected.
 FORMULA_ATTRIBUTES = {"t", "ref", "si", "r1", "r2", "dt2D", "dtr", "del1", "del2", "ca", "aca", "bx"}
 # ECMA-376 Part 1, 18.8.30: the built-in formats whose codes the standard fixes.
 BUILTIN_FORMATS = {
@@ -265,9 +265,10 @@ def formula(f):
         case "array":
             return {"kind": "array", "text": text, "range": attribute("ref")}
         case "dataTable":
-            first = attribute("r1")
+            # An input whose cell was deleted keeps its reference (del1, del2).
+            first = {"cell": attribute("r1"), "deleted": flag("del1")}
             if flag("dt2D"):
-                inputs = {"row": first, "column": attribute("r2")}
+                inputs = {"row": first, "column": {"cell": attribute("r2"), "deleted": flag("del2")}}
             else:
                 inputs = {"row" if flag("dtr") else "column": first}
             return {"kind": "dataTable", "range": attribute("ref"), "input": inputs}
