@@ -982,11 +982,48 @@ Against the raw whole-save build, it used 38.8% more CPU in many-entry
 chunk traversal and 117.4% more CPU in whole repack. It stays separate
 from the selected raw whole-save path.
 
+The shared writer helper introduced extra atomic archive-list retains
+and releases. In matched profiles its list decref accounted for 330
+direct samples in whole repack and 329 in chunk traversal. Keeping the
+whole loop intact and putting raw copying inside the cursor reduced
+many-entry traversal CPU by 8.9%, with whole repack within 0.6%. Streamed
+files used 5.3% less CPU for many entries, 5.6% less for long names,
+and 3.9% less on ZIP64. All 683 tests passed.
+
+The stream profile also attributed 90 samples to copying the central
+directory before writing its footer. Extending that buffer directly
+reduced traversal CPU by 5.3% for many entries and 7.6% for long names.
+The whole-save control stayed within 1%. All 683 tests passed. The
+final chunk has the same bytes and may retain spare list capacity.
+The first combined build cut traversal CPU by 14.1%, streamed-save CPU
+by 5.3% for many entries and 8.6% for ZIP64, and ZIP64 peak RSS from
+28.1 to 23.7 MiB. Whole repack used 2.1% more CPU and the mixed
+first-chunk control 3.0% more. All 684 tests passed and emitted ZIP
+files were byte-identical and passed CRC checks.
+
+A second combined build retained the original bulk footer writer and
+appended the streamed footer directly to the cursor's directory buffer.
+Six matched trials per build reduced many-entry traversal CPU by 19.1%
+and ZIP64 streamed-save CPU by 6.2% compared with the raw whole-save
+build. Whole repack used 1.1% less CPU. Many-entry streamed-save CPU fell
+by 1.2%, with greater timing variation than the traversal benchmark.
+On the long-name fixture, traversal used 20.3% less CPU and streamed save
+used 8.4% less. ZIP64 streamed peak RSS fell from 28.2 to 23.8 MiB.
+The streamed footer and cursor changes use a local ZIP override. All
+684 tests passed and the timed archives matched byte for byte and passed
+CRC checks. The workbook and LibreOffice round trips passed. In a matched
+traversal profile, direct copy samples fell from 117 of 1,669 to 40 of 1,673
+main-thread samples. The cursor advance and central-record writer remained
+the two largest routines, at 453 and 277 direct samples.
+
 With the published ZIP dependency, unedited whole saves now write entries
 in a direct loop. Paired CPU fell by 4.1% for the 4,102-entry fixture,
 3.2% for 32,774 entries, 4.9% for long names, and 4.0% for ZIP64. The
 mixed control used 1.0% more CPU. All 128 tests passed and all saved
 archives matched byte for byte and passed independent ZIP CRC checks.
+The workbook and LibreOffice round trips passed. A follow-up sample still
+showed ZIP path hashing and per-entry header construction under the direct
+loop.
 
 Against its matched compact-and-bulk baseline, a 32-bit ordinal table
 kept ordinary open CPU within 2%. At 98,304 entries it used 2.7% less CPU
@@ -1062,6 +1099,14 @@ edit CPU fell by 18.3% on wide and 14.2% on mixed. The full edit cycles
 used 11.2% and 9.5% less CPU, respectively. All edit and lifecycle archives
 matched byte for byte and passed ZIP CRC checks. All 485 tests and the
 workbook and LibreOffice round trips passed.
+
+With published dependencies, a no-whitespace check on short text runs
+reduced rich shared-string open CPU by 1.3%. The other four reader
+workloads stayed within 0.6%, and the ASCII and Unicode boundary-space
+holdouts were effectively flat. The Unicode holdout had wider timing
+variation. All 129 tests passed, with 968 differential inputs covering
+XML-only whitespace, Unicode boundaries, escapes, and preservation.
+The short-text variant stays local.
 
 Reusing the DEFLATE workspace for streamed entries of 32–16,384 bytes
 used 25.9% less CPU for 20,000 one-row sheets, 19.4% less for 2,048
