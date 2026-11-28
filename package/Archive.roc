@@ -16,7 +16,7 @@ Archive :: { bytes : List(U8), entries : List(Zip.Entry) }.{
 	open : List(U8) -> Try(Archive, OpenError)
 	open = |bytes| {
 		index = Zip.entries(bytes) ? ZipRead
-		if index.any(|entry| entry.path == "[Content_Types].xml") {
+		if index.any(|entry| is_content_types(entry.path)) {
 			Ok({ bytes, entries: index })
 		} else {
 			Err(MissingContentTypes)
@@ -73,6 +73,21 @@ Archive :: { bytes : List(U8), entries : List(Zip.Entry) }.{
 			}
 		}
 	}
+}
+
+# OPC compares logical item name prefixes using ASCII case-insensitivity.
+is_content_types : Str -> Bool
+is_content_types = |path| {
+	expected = "[content_types].xml".to_utf8()
+	bytes = path.to_utf8()
+	bytes.len() == expected.len() and bytes.map(|byte| if (byte >= 'A' and byte <= 'Z') byte + 32 else byte) == expected
+}
+
+expect {
+	bytes = Zip.create([{ path: "[content_types].XML", content: "<Types/>".to_utf8() }], None)?
+	archive = Archive.open(bytes)?
+	rewritten = Archive.repack(archive)?
+	Zip.extract(rewritten)? == Zip.extract(bytes)?
 }
 
 expect {
