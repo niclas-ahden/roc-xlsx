@@ -17,6 +17,7 @@ from zipfile import ZipFile
 from make_fixtures import OFFICE, PACKAGE, SHEET, STRICT_OFFICE, STRICT_SHEET
 
 VERSION = "roc-xlsx-snapshot/1"
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 RELATIONSHIP = f"{{{PACKAGE}}}Relationship"
 ESCAPE = re.compile(r"_x([0-9a-fA-F]{4})_")
 CELL_REFERENCE = re.compile(r"([A-Z]+)([1-9][0-9]*)")
@@ -26,10 +27,10 @@ def resolve(source, target):
     return posixpath.normpath(posixpath.join(posixpath.dirname(source), target)).lstrip("/")
 
 
-def relationships(archive, source=""):
+def relationships(archive, parts, source=""):
     folder, name = posixpath.split(source)
     rels_path = posixpath.join(folder, "_rels", f"{name}.rels")
-    root = ET.fromstring(archive.read(rels_path))
+    root = ET.fromstring(archive.read(parts[rels_path.translate(ASCII_LOWER)]))
     return {
         rel.attrib["Id"]: (rel.attrib["Type"], resolve(source, rel.attrib["Target"]))
         for rel in root.findall(RELATIONSHIP)
@@ -130,15 +131,20 @@ def rows(worksheet, shared, ns):
 
 def snapshot(path):
     with ZipFile(path) as archive:
-        workbook_path, = typed_targets(relationships(archive), "officeDocument")
+        names = archive.namelist()
+        parts = {name.translate(ASCII_LOWER): name for name in names}
+        if len(parts) != len(names):
+            raise ValueError(f"{path}: duplicate OPC part names")
+        workbook_target, = typed_targets(relationships(archive, parts), "officeDocument")
+        workbook_path = parts[workbook_target.translate(ASCII_LOWER)]
         workbook, ns = xml(archive, workbook_path, "workbook")
         properties = workbook.find("s:workbookPr", ns)
         use_1904 = properties is not None and properties.get("date1904") in ("1", "true")
-        rels = relationships(archive, workbook_path)
+        rels = relationships(archive, parts, workbook_path)
         shared = []
         if targets := typed_targets(rels, "sharedStrings"):
             strings_path, = targets
-            strings, strings_ns = xml(archive, strings_path, "sst")
+            strings, strings_ns = xml(archive, parts[strings_path.translate(ASCII_LOWER)], "sst")
             shared = [rich_string(item, strings_ns) for item in strings.findall("s:si", strings_ns)]
         sheets = []
         for sheet in workbook.findall("s:sheets/s:sheet", ns):
@@ -146,6 +152,7 @@ def snapshot(path):
             kind, part = rels[rel_id]
             if kind not in (f"{OFFICE}/worksheet", f"{STRICT_OFFICE}/worksheet"):
                 continue
+            part = parts[part.translate(ASCII_LOWER)]
             worksheet, sheet_ns = xml(archive, part, "worksheet")
             sheets.append({
                 "name": decode_text(sheet.attrib["name"]), "path": part, "visibility": sheet.get("state", "visible"),

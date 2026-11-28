@@ -178,6 +178,21 @@ def corpus(directory):
     write_zip(directory / "strict.xlsx", strict)
     write_streamed_zip(directory / "streamed-zip64.xlsx", strict)
 
+    # Colons are allowed in absolute paths and after the first relative
+    # segment. OPC resolves physical part names case-insensitively in ASCII.
+    colon_book = "books/book:2026.xml"
+    colon_sheet = "xl/worksheets/sheet:1.xml"
+    opc_targets = {
+        "[Content_Types].xml": content_types(colon_book, [colon_sheet]),
+        "_rels/.rels": relationships([("root", "officeDocument", "Books/Book:2026.xml", "")], STRICT_OFFICE),
+        colon_book: strict[strict_book],
+        "books/_rels/book:2026.xml.rels": relationships(
+            [("sheet", "worksheet", "/XL/Worksheets/Sheet:1.xml", "")], STRICT_OFFICE
+        ),
+        colon_sheet: strict[strict_sheet],
+    }
+    write_zip(directory / "opc-targets.xlsx", opc_targets)
+
     # Encode metadata in big-endian UTF-16 and the worksheet in little-endian
     # UTF-16. The explicit BOMs make these fixture bytes host-independent.
     utf16_book = "books/main.xml"

@@ -30,7 +30,7 @@ files in a temporary directory.
 
 The self-authored fixtures in [make_fixtures.py](make_fixtures.py) are
 regenerable with Python's standard library. They cover relationships with
-relocated parts, Strict OOXML, both UTF-16 byte orders, shared and rich text,
+relocated and case-insensitive part targets, Strict OOXML, both UTF-16 byte orders, shared and rich text,
 escaped sheet names and cell text, explicitly typed dates, style IDs, sparse
 and inferred coordinates, empty rows and worksheets, formula caches and
 shared formulas, and an opaque binary part. The archive fixtures exercise ZIP
