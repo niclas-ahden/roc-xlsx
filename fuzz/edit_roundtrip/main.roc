@@ -183,6 +183,7 @@ edit_event = |error|
 				Formula => "with_rows refused a formula"
 			}
 		Unreadable(_) => "with_rows could not read the sheet"
+		MissingWorksheet(_) => "with_rows found no worksheet part"
 	}
 
 ## Writing a sheet's rows back as read leaves them as they were.
@@ -1089,28 +1090,15 @@ gen_bits = |reader, count| {
 	($r, $bits)
 }
 
-## Error codes, among them `Other` codes that cannot read back as written:
-## empty, padded, or spelling a code another tag names.
+## Error codes: the seven of ECMA-376, and `Other` codes, which the writer
+## refuses, among them Excel's newer errors.
 error_values : List(Xlsx.CellError)
 error_values = [Null, DivZero, BadValue, BadRef, BadName, BadNum, NotAvailable, Other("#SPILL!"), Other("#CALC!"), Other("#GETTING_DATA"), Other("#FIELD!"), Other("#BLOCKED!"), Other("#CONNECT!"), Other("#BUSY!"), Other("#UNKNOWN!"), Other("#PYTHON!"), Other("#BAD\u(7)\r"), Other(""), Other(" #X "), Other("#N/A"), Other("#DIV/0!")]
 
-## The codes the other error tags name, as Excel spells them.
-classic_codes : List(Str)
-classic_codes = ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"]
-
-is_xml_space : U8 -> Bool
-is_xml_space = |byte| byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r'
-
-## An `Other` code reads back as itself when it is non-empty, starts and
-## ends with no XML whitespace, and is not a code another tag names.
+## A cell holds one of the seven error values of ECMA-376, which the other
+## tags name, so the writer refuses every `Other` code.
 is_writable_code : Str -> Bool
-is_writable_code = |code| {
-	bytes = code.to_utf8()
-	match (bytes.first(), bytes.last()) {
-		(Ok(first), Ok(last)) => !is_xml_space(first) and !is_xml_space(last) and !classic_codes.contains(code)
-		_ => Bool.False
-	}
-}
+is_writable_code = |_| Bool.False
 
 ## Named moments: the first serials, Excel's leap day, and the last
 ## millisecond.
@@ -1486,7 +1474,7 @@ declared_names = [
 	"column-past-the-last",
 	"long-text",
 	"malformed-iso-date",
-	"padded-error-code",
+	"other-error-code",
 	"edit-row-zero",
 	"edit-row-repeated",
 	"edit-column-past-the-last",
@@ -1521,7 +1509,7 @@ declared_scenario = |name| {
 		"column-past-the-last" => unedited([{ name: "Wide", rows: [List.repeat(Blank, max_column).append(Boolean(Bool.True))] }])
 		"long-text" => unedited([{ name: "Long", rows: [[Text(Str.repeat("a", max_text + 1))]] }])
 		"malformed-iso-date" => unedited([{ name: "Dates", rows: [[IsoDate({ text: "2025-02-03", valid: Bool.True }), malformed("2025-02-29")]] }])
-		"padded-error-code" => unedited([{ name: "Errors", rows: [[Error(Other("#SPILL!")), Error(Other(" #X "))]] }])
+		"other-error-code" => unedited([{ name: "Errors", rows: [[Error(DivZero), Error(Other("#SPILL!"))]] }])
 		"edit-row-zero" => edited(InsertRow({ number: Exactly(0), appended: Bool.False }))
 		"edit-row-repeated" => edited(InsertRow({ number: Existing(1), appended: Bool.False }))
 		"edit-column-past-the-last" => edited(InsertCell({ row: 0, column: Exactly(16_385), value: Blank, formula: constant, style: Pool(0), appended: Bool.False }))

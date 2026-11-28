@@ -28,6 +28,7 @@ ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstu
 RELATIONSHIP = f"{{{PACKAGE}}}Relationship"
 ESCAPE = re.compile(r"_x([0-9a-fA-F]{4})_")
 CELL_REFERENCE = re.compile(r"([A-Z]+)([1-9][0-9]*)")
+RANGE = re.compile(r"[A-Z]+[1-9][0-9]*(?::[A-Z]+[1-9][0-9]*)?")
 # Calculation hints are outside the formula model, so they are accepted and
 # not projected.
 FORMULA_ATTRIBUTES = {"t", "ref", "si", "r1", "r2", "dt2D", "dtr", "del1", "del2", "ca", "aca", "bx"}
@@ -112,10 +113,21 @@ def child(element, ns, local):
     return found[0] if found else None
 
 
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+
+def text_of(node):
+    """A t element's text. Without xml:space="preserve", leading and
+    trailing XML whitespace is not part of it, as Excel reads it; escapes
+    are decoded after."""
+    raw = node.text or ""
+    return decode_text(raw if node.get(XML_SPACE) == "preserve" else raw.strip(" \t\r\n"))
+
+
 def rich_string(container, ns):
     # Reading only these child paths avoids expanding phonetic annotations.
     return "".join(
-        decode_text(node.text or "")
+        text_of(node)
         for node in container.findall("s:t", ns) + container.findall("s:r/s:t", ns)
     )
 
@@ -252,26 +264,34 @@ def formula(f):
         raise ValueError(f"formula attributes outside the model: {sorted(unknown)}")
     # Formula text is an ST_Xstring, escaped as cell text is.
     text = decode_text(f.text or "")
-    attribute = lambda name: f.attrib[name].strip(" \t\r\n")
+    # ST_Ref and ST_CellRef are strings, as is the type enumeration, so
+    # whitespace in them counts; xsd:unsignedInt and xsd:boolean collapse.
+    def reference(name, pattern):
+        value = f.attrib[name]
+        if not pattern.fullmatch(value):
+            raise ValueError(f"formula {name} is not an A1 reference: {value!r}")
+        return value
+    cell = lambda name: reference(name, CELL_REFERENCE)
+    span = lambda name: reference(name, RANGE)
     flag = lambda name: f.get(name, "0").strip(" \t\r\n") in ("1", "true")
-    match f.get("t", "normal").strip(" \t\r\n"):
+    match f.get("t", "normal"):
         case "normal":
             return {"kind": "formula", "text": text}
         case "shared":
-            group = int(attribute("si"))
+            group = int(f.attrib["si"].strip(" \t\r\n"))
             if "ref" in f.attrib:
-                return {"kind": "shared", "group": group, "text": text, "range": attribute("ref")}
+                return {"kind": "shared", "group": group, "text": text, "range": span("ref")}
             return {"kind": "shared", "group": group}
         case "array":
-            return {"kind": "array", "text": text, "range": attribute("ref")}
+            return {"kind": "array", "text": text, "range": span("ref")}
         case "dataTable":
             # An input whose cell was deleted keeps its reference (del1, del2).
-            first = {"cell": attribute("r1"), "deleted": flag("del1")}
+            first = {"cell": cell("r1"), "deleted": flag("del1")}
             if flag("dt2D"):
-                inputs = {"row": first, "column": {"cell": attribute("r2"), "deleted": flag("del2")}}
+                inputs = {"row": first, "column": {"cell": cell("r2"), "deleted": flag("del2")}}
             else:
                 inputs = {"row" if flag("dtr") else "column": first}
-            return {"kind": "dataTable", "range": attribute("ref"), "input": inputs}
+            return {"kind": "dataTable", "range": span("ref"), "input": inputs}
         case other:
             raise ValueError(f"formula type outside the model: {other!r}")
 
@@ -332,7 +352,9 @@ def snapshot(path):
         for sheet in workbook.findall("s:sheets/s:sheet", ns):
             rel_id = sheet.get(f"{{{OFFICE}}}id", sheet.get(f"{{{STRICT_OFFICE}}}id"))
             if rel_id is not None and not rel_id.strip(" \t\r\n"):
-                # An empty id names no part: Excel writes one for a macro module sheet.
+                # An empty id names no part. Excel writes one for a macro
+                # module sheet and opens it as an empty worksheet.
+                sheets.append({"name": decode_text(sheet.attrib["name"]), "visibility": sheet.get("state", "visible"), "rows": []})
                 continue
             kind, part = rels[rel_id]
             if kind not in (f"{OFFICE}/worksheet", f"{STRICT_OFFICE}/worksheet"):

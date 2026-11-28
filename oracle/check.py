@@ -8,6 +8,7 @@ import argparse
 import csv
 from datetime import datetime
 import difflib
+import json
 import posixpath
 import re
 from pathlib import Path
@@ -19,7 +20,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from make_fixtures import corpus
-from snapshot import VERSION, children, column_number, pretty, snapshot
+from snapshot import VERSION, cell_reference, children, column_number, is_datetime, pretty, snapshot
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCAL_HEADER = struct.Struct("<4s5H3I2H")
@@ -288,6 +289,20 @@ def compare_edit(original, rewritten):
                     raise AssertionError(f"{rewritten.name}: an edited workbook does not ask for recalculation")
 
 
+def unsigned(projection):
+    """The projection as a rewrite writes it: a number's leading plus sign,
+    which Excel refuses, is dropped, leaving its value."""
+    copy = json.loads(json.dumps(projection))
+    for sheet in copy["sheets"]:
+        for row in sheet["rows"]:
+            for cell in row["cells"]:
+                if cell["kind"] == "number":
+                    cell["value"] = cell["value"].removeprefix("+")
+                elif cell["kind"] == "datetime":
+                    cell["value"]["serial"] = cell["value"]["serial"].removeprefix("+")
+    return copy
+
+
 def validate(driver, source, output):
     expected = snapshot(source)
     same(f"{source.name}: Roc and Python readers", expected, roc_snapshot(driver, source))
@@ -301,8 +316,9 @@ def validate(driver, source, output):
     target = output / f"{source.stem}.rewrite.xlsx"
     run(driver, "rewrite", source, target)
     compare_edit(source, target)
-    same(f"{target.name}: Python after rewriting every sheet's rows", expected, snapshot(target))
-    same(f"{target.name}: Roc after rewriting every sheet's rows", expected, roc_snapshot(driver, target))
+    rewritten = unsigned(expected)
+    same(f"{target.name}: Python after rewriting every sheet's rows", rewritten, snapshot(target))
+    same(f"{target.name}: Roc after rewriting every sheet's rows", rewritten, roc_snapshot(driver, target))
     written["rewrite"] = target
     print(f"PASS {source.name}: reader, ZIP part preservation, both round trips, row rewrite", flush=True)
     return written
@@ -408,7 +424,100 @@ def check_libreoffice(soffice, work, driver, created, rewritten):
     print("PASS LibreOffice reads Roc output and Roc reads LibreOffice output", flush=True)
 
 
-def check(roc, soffice):
+# Fixtures valid under the standard that Excel refuses to open: schema-valid
+# spellings of row numbers and numbers, colons in part names, and ZIP data
+# descriptors with ZIP64 local headers. Their row rewrites are checked.
+EXCEL_REFUSES = {"lexical.xlsx", "opc-targets.xlsx", "streamed-zip64.xlsx", "opc-targets.rewrite.xlsx"}
+RANGE_ROW = re.compile(r"[0-9]+$")
+EXCEL_CONTAINER = Path.home() / "Library" / "Containers" / "com.microsoft.Excel" / "Data"
+EXCEL_RESAVE = """
+on run argv
+    with timeout of 60 seconds
+        tell application "Microsoft Excel"
+            set display alerts to false
+            open (POSIX file (item 1 of argv))
+            set wb to active workbook
+            save workbook as wb filename (item 2 of argv) file format Excel XML file format
+            close wb saving no
+        end tell
+    end timeout
+end run
+"""
+
+
+def excel_meaning(projection):
+    """What each cell means to Excel: numbers, dates included, to 15
+    significant digits; an ISO date as the serial of its instant in the
+    workbook's date system, a date-time where the cell's format is one;
+    formula cells only as formulas, since Excel
+    recalculates them; and no blank cells, which Excel does not keep."""
+    sheets = []
+    for sheet in projection["sheets"]:
+        cells = {}
+        covered = covered_cells(sheet)
+        system = next((cell["value"]["system"] for row in sheet["rows"] for cell in row["cells"] if cell["kind"] == "datetime"), "1900")
+        for row in sheet["rows"]:
+            for cell in row["cells"]:
+                kind, value = cell["kind"], cell["value"]
+                if cell["reference"] in covered:
+                    continue
+                if cell["formula"] is not None:
+                    cells[cell["reference"]] = ("formula",)
+                    continue
+                if kind == "blank":
+                    continue
+                if kind == "number":
+                    value = float(f"{float(value):.15g}")
+                elif kind == "datetime":
+                    value = float(f"{float(value['serial']):.15g}")
+                elif kind == "isodate":
+                    epoch = datetime(1899, 12, 30) if system == "1900" else datetime(1904, 1, 1)
+                    kind = "datetime" if is_datetime(cell["style"]["format"]) else "number"
+                    value = float(f"{(datetime.fromisoformat(value) - epoch).total_seconds() / 86400:.15g}")
+                cells[cell["reference"]] = (kind, value)
+        sheets.append((sheet["name"], sheet["visibility"], cells))
+    return sheets
+
+
+def covered_cells(sheet):
+    """The cells an array formula or data table covers beyond its first,
+    whose results Excel writes when it saves."""
+    covered = set()
+    for row in sheet["rows"]:
+        for cell in row["cells"]:
+            formula = cell["formula"]
+            if formula is None or formula["kind"] not in ("array", "dataTable"):
+                continue
+            first, _, last = formula["range"].partition(":")
+            last = last or first
+            top, left = int(RANGE_ROW.search(first)[0]), column_number(first)
+            bottom, right = int(RANGE_ROW.search(last)[0]), column_number(last)
+            covered |= {cell_reference(column, number) for number in range(top, bottom + 1) for column in range(left, right + 1)}
+            covered.discard(cell["reference"])
+    return covered
+
+
+def check_excel(files):
+    """Excel opens each workbook and saves it; its save must mean what the
+    workbook meant. A workbook Excel refuses leaves no save."""
+    with tempfile.TemporaryDirectory(prefix="roc-xlsx-excel-", dir=EXCEL_CONTAINER) as directory:
+        sandbox = Path(directory)
+        script = sandbox / "resave.applescript"
+        script.write_text(EXCEL_RESAVE)
+        for source in files:
+            if source.name in EXCEL_REFUSES:
+                continue
+            inside = sandbox / source.name
+            inside.write_bytes(source.read_bytes())
+            saved = sandbox / f"excel-{source.name}"
+            subprocess.run(["osascript", script, inside, saved], capture_output=True, text=True, timeout=120)
+            if not saved.is_file():
+                raise AssertionError(f"Excel did not open {source.name}")
+            same(f"{source.name}: Excel reads what the package reads", excel_meaning(snapshot(source)), excel_meaning(snapshot(saved)))
+    print(f"PASS Excel reads {len([f for f in files if f.name not in EXCEL_REFUSES])} workbooks as the package does", flush=True)
+
+
+def check(roc, soffice, excel):
     with tempfile.TemporaryDirectory(prefix="roc-xlsx-oracle-") as directory:
         work = Path(directory).resolve()
         driver = work / ("oracle.exe" if sys.platform == "win32" else "oracle")
@@ -430,6 +539,8 @@ def check(roc, soffice):
         rewritten.mkdir()
         for source in sorted(inputs.glob("*.xlsx")):
             validate(driver, source, rewritten)
+        if excel:
+            check_excel(sorted(inputs.glob("*.xlsx")) + sorted(rewritten.glob("*.rewrite.xlsx")))
         if soffice:
             check_libreoffice(soffice, work, driver, created, rewritten)
         else:
@@ -440,8 +551,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--roc", default="roc", help="Roc executable")
     parser.add_argument("--soffice", help="LibreOffice executable")
+    parser.add_argument("--excel", action="store_true", help="also have Microsoft Excel for Mac read every workbook")
     args = parser.parse_args()
     try:
-        check(args.roc, args.soffice)
+        check(args.roc, args.soffice, args.excel)
     except (AssertionError, OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"FAIL {error}\n")

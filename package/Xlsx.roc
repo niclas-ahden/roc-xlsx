@@ -146,8 +146,10 @@ Xlsx :: [].{
 				and a.millisecond == b.millisecond
 	}
 
-	## An error value Excel shows in a cell. `Other` holds error codes
-	## outside the classic set, such as `#SPILL!`, as spelled.
+	## An error value in a cell: one of the seven ECMA-376 defines, or, as
+	## read, `Other` with any other code as spelled, such as `#SPILL!`.
+	## Excel stores its newer errors differently, and refuses such codes as
+	## cell values, so the writer refuses `Other`.
 	CellError : [Null, DivZero, BadValue, BadRef, BadName, BadNum, NotAvailable, Other(Str)]
 
 	## What a cell stores to compute its value.
@@ -270,7 +272,9 @@ Xlsx :: [].{
 	}.{
 
 		## The worksheets, in workbook order. Chartsheets, dialog sheets and
-		## macro sheets are not listed.
+		## macro sheets are not listed. A sheet with an empty relationship id,
+		## which Excel writes for a macro module sheet and opens as an empty
+		## worksheet, is listed with no rows.
 		sheets : Workbook -> List(Sheet)
 		sheets = |workbook| workbook.worksheets.map_with_index(|entry, index| { workbook, index, entry })
 
@@ -337,9 +341,10 @@ Xlsx :: [].{
 				Unopened,
 				Err(Unknown),
 				|state|
-					match state {
-						Unopened =>
-							match read_part(workbook.archive, workbook.limits, sheet.entry.part, MaxWorksheetBytes) {
+					match (state, sheet.entry.part) {
+						(Unopened, NoPart) => Err(NoMore)
+						(Unopened, Part(worksheet)) =>
+							match read_part(workbook.archive, workbook.limits, worksheet, MaxWorksheetBytes) {
 								Ok(part) =>
 									match walker(part, workbook.limits, Spreadsheet, ["worksheet", "sheetData", "row"], WorksheetGrid) {
 										Ok(start) => next_row(workbook.context, start, 0)
@@ -347,8 +352,8 @@ Xlsx :: [].{
 									}
 								Err(failure) => Ok((Err(rows_error(failure)), Ended))
 							}
-						Reading({ walker: current, previous }) => next_row(workbook.context, current, previous)
-						Ended => Err(NoMore)
+						(Reading({ walker: current, previous }), _) => next_row(workbook.context, current, previous)
+						(Ended, _) => Err(NoMore)
 					},
 			)
 		}
@@ -389,7 +394,11 @@ Xlsx :: [].{
 			workbook = sheet.workbook
 			check_rows(sheet.entry.name, replacement, workbook.context.formats.len())?
 			unreadable = |failure| Unreadable(rows_error(failure))
-			part = read_part(workbook.archive, workbook.limits, sheet.entry.part, MaxWorksheetBytes) ? unreadable
+			worksheet = match sheet.entry.part {
+				Part(found) => found
+				NoPart => return Err(MissingWorksheet(sheet.entry.name))
+			}
+			part = read_part(workbook.archive, workbook.limits, worksheet, MaxWorksheetBytes) ? unreadable
 			text = edited_worksheet(part, workbook.limits, workbook.context, replacement) ? unreadable
 			edited = workbook.archive.replace(part.path, text)
 			archive = recalculate(edited, workbook.limits, workbook.metadata) ? unreadable
@@ -431,6 +440,7 @@ Xlsx :: [].{
 		UnwritableRow({ sheet : Str, number : U64, reason : [Number, Order] }),
 		UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, Order, Style, TextTooLong, IsoDate, ErrorCode, Formula] }),
 		Unreadable(RowsError),
+		MissingWorksheet(Str),
 	]
 
 	## Create a workbook. Each sheet's rows are lists of values, from
@@ -448,9 +458,8 @@ Xlsx :: [].{
 	## `: \ / ? * [ ]` or a control character, no apostrophe at either end,
 	## not `History`, and unique without regard to case. A sheet holds at
 	## most 1,048,576 rows and 16,384 columns, and a cell at most 32,767
-	## characters of text. An `Error(Other(code))` has a code the other
-	## error tags do not name, such as `#SPILL!`, without surrounding
-	## whitespace. An `IsoDate` is an ISO 8601 date, `2025-02-03`,
+	## characters of text. An error is one of the seven ECMA-376 defines, so
+	## `Error(Other(code))` is refused. An `IsoDate` is an ISO 8601 date, `2025-02-03`,
 	## or date and time, `2025-02-03T12:45:00`, with an optional fraction of a
 	## second and `Z` or offset.
 	##
@@ -739,7 +748,7 @@ civil_from_days = |since_epoch| {
 }
 
 # A worksheet listed by the workbook, with the name of its part.
-SheetEntry : { name : Str, part : Str, visibility : [Visible, Hidden, VeryHidden] }
+SheetEntry : { name : Str, part : [Part(Str), NoPart], visibility : [Visible, Hidden, VeryHidden] }
 
 Part : { path : Str, text : Str }
 
@@ -1132,17 +1141,6 @@ read_sheet = |path, relationships, source, element| {
 	raw_name = attribute(element.attributes, "name") ? |_| InvalidSheet({ part: path, problem: MissingName })
 	name = decode_xstring(raw_name)
 	rel_attr = element.attributes.find_first(|item| item.name.local == "id" and (item.name.namespace == Uri(office_rel_ns) or item.name.namespace == Uri(strict_office_rel_ns))) ? |_| InvalidSheet({ part: path, problem: MissingRelationshipId(name) })
-	# Excel writes an empty id for a sheet it keeps no part for, such as a
-	# macro module sheet. It names no relationship, so no worksheet.
-	if trim_xml_space(rel_attr.value).is_empty() {
-		return Ok(Err(NotWorksheet(name)))
-	}
-	rel = relationships.get(rel_attr.value) ? |_| MissingRelationship({ part: path, id: rel_attr.value })
-	if !is_relationship_type(rel, "worksheet") {
-		return Ok(Err(NotWorksheet(name)))
-	}
-	resolved = resolve_target(path, rel)?
-	part = source.part_name(resolved)?
 	state = attribute(element.attributes, "state") ?? "visible"
 	visibility = match state {
 		"visible" => Visible
@@ -1150,7 +1148,18 @@ read_sheet = |path, relationships, source, element| {
 		"veryHidden" => VeryHidden
 		_ => return Err(InvalidSheet({ part: path, problem: InvalidState({ name, state }) }))
 	}
-	Ok(Ok({ name, part, visibility }))
+	# Excel writes an empty id for a sheet it keeps no part for, such as a
+	# macro module sheet, and opens it as an empty worksheet.
+	if trim_xml_space(rel_attr.value).is_empty() {
+		return Ok(Ok({ name, part: NoPart, visibility }))
+	}
+	rel = relationships.get(rel_attr.value) ? |_| MissingRelationship({ part: path, id: rel_attr.value })
+	if !is_relationship_type(rel, "worksheet") {
+		return Ok(Err(NotWorksheet(name)))
+	}
+	resolved = resolve_target(path, rel)?
+	part = source.part_name(resolved)?
+	Ok(Ok({ name, part: Part(part), visibility }))
 }
 
 # Match a path from the document root, handing only each selected subtree to
@@ -1481,25 +1490,37 @@ read_formula : ElementData -> Try(Xlsx.Formula, [Invalid])
 read_formula = |node| {
 	# Formula text is an ST_Xstring, escaped as cell text is.
 	text = decode_xstring(text_content(node))
-	attr = |name| attribute(node.attributes, name).map_ok(trim_xml_space).map_err(|_| Invalid)
-	match attr("t") ?? "normal" {
+	# The type is a string enumeration and references are ST_Ref and
+	# ST_CellRef strings, so their whitespace counts; the index and flags
+	# are xsd:unsignedInt and xsd:boolean, whose whitespace collapses.
+	exact = |name| attribute(node.attributes, name).map_err(|_| Invalid)
+	attr = |name| exact(name).map_ok(trim_xml_space)
+	range_attr = |name| {
+		range = exact(name)?
+		if (is_range(range)) Ok(range) else Err(Invalid)
+	}
+	cell_attr = |name| {
+		reference = exact(name)?
+		if (Coordinate.parse(reference).is_ok()) Ok(reference) else Err(Invalid)
+	}
+	match exact("t") ?? "normal" {
 		"normal" => Ok(Formula(text))
 		"shared" => {
 			group = xml_index(attr("si")?, U32.from_str) ? |_| Invalid
-			role = match attr("ref") {
-				Ok(range) => Source({ text, range })
+			role = match exact("ref") {
+				Ok(_) => Source({ text, range: range_attr("ref")? })
 				Err(_) => Member
 			}
 			Ok(SharedFormula({ group, role }))
 		}
-		"array" => Ok(ArrayFormula({ text, range: attr("ref")? }))
+		"array" => Ok(ArrayFormula({ text, range: range_attr("ref")? }))
 		"dataTable" => {
-			range = attr("ref")?
+			range = range_attr("ref")?
 			input_cell = |reference, deleted| if (deleted) Deleted(reference) else Cell(reference)
-			first = input_cell(attr("r1")?, xml_flag(attr("del1"))?)
+			first = input_cell(cell_attr("r1")?, xml_flag(attr("del1"))?)
 			input =
 				if xml_flag(attr("dt2D"))? {
-					RowAndColumn({ row: first, column: input_cell(attr("r2")?, xml_flag(attr("del2"))?) })
+					RowAndColumn({ row: first, column: input_cell(cell_attr("r2")?, xml_flag(attr("del2"))?) })
 				} else if xml_flag(attr("dtr"))? {
 					Row(first)
 				} else {
@@ -1653,23 +1674,42 @@ text_content = |node| {
 	}
 }
 
+# A text element's string. Without xml:space="preserve", its leading and
+# trailing XML whitespace is not part of the text, as Excel reads it;
+# escaped characters, decoded after, are kept.
+xml_space_ns : Str
+xml_space_ns = "http://www.w3.org/XML/1998/namespace"
+
+preserves_space : List({ name : XmlNs.Name, value : Str }), Bool -> Bool
+preserves_space = |attributes, inherited|
+	match attributes.find_first(|item| item.name.local == "space" and item.name.namespace == Uri(xml_space_ns)) {
+		Ok(item) => item.value == "preserve"
+		Err(_) => inherited
+	}
+
+text_of : Str, Bool -> Str
+text_of = |raw, preserve| decode_xstring(if (preserve) raw else trim_xml_space(raw))
+
+t_text : ElementData -> Str
+t_text = |t| text_of(text_content(t), preserves_space(t.attributes, Bool.False))
+
 rich_text : ElementData -> Str
 rich_text = |element| {
 	match element.children {
-		[Element(t)] if is_sheet_name(t.name, "t") => return decode_xstring(text_content(t))
+		[Element(t)] if is_sheet_name(t.name, "t") => return t_text(t)
 		_ => {}
 	}
 	var $bytes = []
 	for child in element.children {
 		match child {
 			Element(t) if is_sheet_name(t.name, "t") => {
-				$bytes = $bytes.concat(decode_xstring(text_content(t)).to_utf8())
+				$bytes = $bytes.concat(t_text(t).to_utf8())
 			}
 			Element(run) if is_sheet_name(run.name, "r") => {
 				for run_child in run.children {
 					match run_child {
 						Element(t) if is_sheet_name(t.name, "t") => {
-							$bytes = $bytes.concat(decode_xstring(text_content(t)).to_utf8())
+							$bytes = $bytes.concat(t_text(t).to_utf8())
 						}
 						_ => {}
 					}
@@ -1690,6 +1730,7 @@ SharedStringState : {
 	scope : [OutsideItem, InItem, InRun],
 	text_depth : U64,
 	text : Str,
+	preserve : Bool,
 	value : Str,
 	wrong_root : Bool,
 	strings : List(Str),
@@ -1700,7 +1741,7 @@ read_shared_strings = |part, limits| {
 	props : Xml.ReaderProps
 	props = { max_depth: limits.max_xml_depth, max_elements: limits.max_xml_elements, max_attributes: limits.max_xml_attributes }
 	initial : SharedStringState
-	initial = { depth: 0, scope: OutsideItem, text_depth: 0, text: "", value: "", wrong_root: Bool.False, strings: [] }
+	initial = { depth: 0, scope: OutsideItem, text_depth: 0, text: "", preserve: Bool.False, value: "", wrong_root: Bool.False, strings: [] }
 	read = XmlNs.fold_source(part.text, props, initial, read_shared_event) ? |error| xml_failure(part.path, error)
 	if read.wrong_root {
 		Err(UnexpectedRoot({ part: part.path, expected: "sst" }))
@@ -1731,7 +1772,7 @@ read_shared_event = |state, event| {
 				} else if state.scope == InItem and state.depth == 2 and is_sheet_name(tag.name, "r") {
 					{ ..child, scope: InRun }
 				} else if ((state.scope == InItem and state.depth == 2) or (state.scope == InRun and state.depth == 3)) and is_sheet_name(tag.name, "t") {
-					{ ..child, text_depth: child.depth }
+					{ ..child, text_depth: child.depth, preserve: preserves_space(tag.attributes.map(|item| { name: item.name, value: item.value }), Bool.False) }
 				} else {
 					child
 				}
@@ -1740,7 +1781,7 @@ read_shared_event = |state, event| {
 		End(_) => {
 			parent = { ..state, depth: state.depth - 1 }
 			if state.text_depth == state.depth {
-				decoded = decode_xstring(state.text)
+				decoded = text_of(state.text, state.preserve)
 				{ ..parent, text_depth: 0, text: "", value: append_text(state.value, decoded) }
 			} else if state.scope == InRun and state.depth == 3 {
 				{ ..parent, scope: InItem }
@@ -1883,7 +1924,7 @@ test_workbook = |body, limits| {
 
 ## Sparse references, typed values, formula caches and rich text are read in file order.
 expect {
-	rows = test_sheet("<s:row r='3'><s:c r='B3' t='b'><s:v>1</s:v></s:c><s:c><s:f t='array' ref='C3'>SUM(1,2)</s:f><s:v>3.0</s:v></s:c></s:row><s:row><s:c t='inlineStr' s='0'><s:is><s:r><s:t> a_x000D_</s:t></s:r><s:rPh sb='0' eb='1'><s:t>ignored</s:t></s:rPh><s:r><s:t>_xD83D__xDE00__x005F_x0042_</s:t></s:r></s:is></s:c></s:row>")?
+	rows = test_sheet("<s:row r='3'><s:c r='B3' t='b'><s:v>1</s:v></s:c><s:c><s:f t='array' ref='C3'>SUM(1,2)</s:f><s:v>3.0</s:v></s:c></s:row><s:row><s:c t='inlineStr' s='0'><s:is><s:r><s:t xml:space='preserve'> a_x000D_</s:t></s:r><s:rPh sb='0' eb='1'><s:t>ignored</s:t></s:rPh><s:r><s:t>_xD83D__xDE00__x005F_x0042_</s:t></s:r></s:is></s:c></s:row>")?
 	rows == [
 		{
 			number: 3,
@@ -1926,7 +1967,7 @@ expect {
 
 ## Each formula type of the file format has its own tag.
 expect {
-	rows = test_sheet("<s:row><s:c><s:f t='shared' ref=' A1:A2 ' si='0'>B1</s:f></s:c><s:c><s:f t='shared' si=' 0 '/></s:c><s:c><s:f ca='1' t='normal'>NOW()</s:f></s:c><s:c><s:f t='dataTable' ref='D1:E2' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dtr='1' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dt2D='true' r1='A9' r2='B9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dt2D='1' r1='A9' r2='B9' del2='true'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' r1='A9' del1='1'/></s:c></s:row>")?
+	rows = test_sheet("<s:row><s:c><s:f t='shared' ref='A1:A2' si=' 0 '>B1</s:f></s:c><s:c><s:f t='shared' si=' 0 '/></s:c><s:c><s:f ca='1' t='normal'>NOW()</s:f></s:c><s:c><s:f t='dataTable' ref='D1:E2' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dtr='1' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dt2D='true' r1='A9' r2='B9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dt2D='1' r1='A9' r2='B9' del2='true'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' r1='A9' del1='1'/></s:c></s:row>")?
 	rows.first()?.cells.map(|cell| cell.formula) == [
 		SharedFormula({ group: 0, role: Source({ text: "B1", range: "A1:A2" }) }),
 		SharedFormula({ group: 0, role: Member }),
@@ -1942,7 +1983,7 @@ expect {
 ## A formula missing what its type requires is a located error.
 expect {
 	invalid = Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: Formula }))
-	["<s:f t='shared'/>", "<s:f t='array'>1</s:f>", "<s:f t='dataTable' ref='A1'/>", "<s:f t='dataTable' ref='A1' r1='B1' dt2D='1'/>", "<s:f t='dataTable' ref='A1' r1='B1' dtr='yes'/>", "<s:f t='other'/>"]
+	["<s:f t='shared'/>", "<s:f t='array'>1</s:f>", "<s:f t='array' ref=' A1:A2 '>1</s:f>", "<s:f t=' array ' ref='A1'>1</s:f>", "<s:f t='dataTable' ref='A1:A2' r1='B1 '/>", "<s:f t='dataTable' ref='A1'/>", "<s:f t='dataTable' ref='A1' r1='B1' dt2D='1'/>", "<s:f t='dataTable' ref='A1' r1='B1' dtr='yes'/>", "<s:f t='other'/>"]
 		.all(|body| test_sheet("<s:row><s:c>${body}</s:c></s:row>") == invalid)
 }
 
@@ -2132,6 +2173,14 @@ expect {
 		and ["", "0x10", "1_0", "NaN", "1e999", " 1"].all(|text| Xlsx.Number.from_str(text).map_ok(|_| {}) == Err(InvalidNumber))
 }
 
+## Text keeps its leading and trailing whitespace only with xml:space="preserve", as Excel reads it.
+expect {
+	rows = test_sheet("<s:row><s:c t='inlineStr'><s:is><s:t>\n a b\t</s:t></s:is></s:c><s:c t='inlineStr'><s:is><s:t xml:space='preserve'> a </s:t></s:is></s:c><s:c t='inlineStr'><s:is><s:r><s:t>East</s:t></s:r><s:r><s:t> &amp; West</s:t></s:r></s:is></s:c><s:c t='inlineStr'><s:is><s:t>_x0020_a_x0020_</s:t></s:is></s:c></s:row>")?
+	shared = read_shared_strings({ path: "shared.xml", text: "<sst xmlns='${sheet_ns}'><si><t> a </t></si><si><r><t>East</t></r><r><t xml:space='preserve'> &amp; West</t></r></si></sst>" }, {})
+	rows.first()?.cells.map(|cell| cell.value) == [Text("a b"), Text(" a "), Text("East& West"), Text(" a ")]
+		and shared == Ok(["a", "East & West"])
+}
+
 ## A reference outside Excel's column bounds returns a located error.
 expect test_sheet("<s:row><s:c r='XFE1'/></s:row>") == Err(InvalidCell({ part: "separate/data.xml", reference: "XFE1", reason: Reference }))
 
@@ -2278,10 +2327,14 @@ expect {
 		and test_styled("", xfs, "<row><c s='3'/></row>", Date1900) == Err(Rows(InvalidCell({ part: "s.xml", reference: "A1", reason: Style })))
 }
 
-## A sheet with an empty relationship id has no part, so it is not a worksheet, but its name is taken.
+## A sheet with an empty relationship id has no part; Excel opens it as an empty worksheet.
 expect {
-	opened = test_open("<sheet name='Module' r:id=''/><sheet name='A' r:id='s'/>", "")?
-	opened.sheets().map(|sheet| sheet.name()) == ["A"]
+	opened = test_open("<sheet name='Module' state='hidden' r:id=''/><sheet name='A' r:id='s'/>", "")?
+	macro = opened.sheet("Module")?
+	opened.sheets().map(|sheet| sheet.name()) == ["Module", "A"]
+		and macro.visibility() == Hidden
+		and macro.read_rows() == Ok([])
+		and macro.with_rows([]).map_ok(|_| {}) == Err(MissingWorksheet("Module"))
 		and test_open("<sheet name='A' r:id=''/><sheet name='a' r:id='s'/>", "").map_ok(|_| {}) == Err(InvalidSheet({ part: "book.xml", problem: DuplicateName("a") }))
 }
 
@@ -2423,9 +2476,9 @@ value_problem = |value|
 	match value {
 		Text(text) if utf16_length(text) > max_cell_text => Err(TextTooLong)
 		IsoDate(text) if !is_iso_date(text) => Err(IsoDate)
-		# An Other code reads back as itself only when it is a code the
-		# classic tags do not name, without the whitespace a reader trims.
-		Error(Other(code)) if code.is_empty() or trim_xml_space(code) != code or cell_error(code) != Other(code) => Err(ErrorCode)
+		# A cell holds one of the error values of ECMA-376; Excel refuses
+		# others, its own newer errors included, as cell values.
+		Error(Other(_)) => Err(ErrorCode)
 		_ => Ok({})
 	}
 
@@ -2580,7 +2633,9 @@ cell_node = |prefix, row, cell, system, extra| {
 		Text(text) if !formula.is_empty() => { kind: [("t", "str")], content: [value(text)] }
 		# Without xml:space, Excel trims leading and trailing whitespace.
 		Text(text) => { kind: [("t", "inlineStr")], content: [element("is", [], [element("t", [("xml:space", "preserve")], [cell_text(text)])])] }
-		Number(number) => { kind: [], content: [value(number.to_str())] }
+		# Excel refuses a number spelled with a leading plus sign, which
+		# the standard does not rule out; dropping it keeps the value.
+		Number(number) => { kind: [], content: [value(number.to_str().drop_prefix("+"))] }
 		DateTime(date_time) => { kind: [], content: [value(serial_in(date_time, system))] }
 		Boolean(boolean) => { kind: [("t", "b")], content: [value(if (boolean) "1" else "0")] }
 		Error(error) => { kind: [("t", "e")], content: [value(cell_error_code(error))] }
@@ -3148,7 +3203,7 @@ expect {
 	noon = Xlsx.DateTime.from_parts({ year: 2025, month: 2, day: 3, hour: 12 }) ?? crash "a valid date"
 	day = Xlsx.DateTime.from_parts({ year: 1900, month: 2, day: 29 }) ?? crash "a valid date"
 	bytes = Xlsx.create([
-		{ name: "Values", rows: [[Text("  padded\r\n"), Number(95), Number(tenth), Boolean(Bool.True)], [], [Blank, Error(DivZero), Error(Other("#SPILL!")), IsoDate("2025-02-03T12:45:00Z")], [DateTime(noon), DateTime(day)]] },
+		{ name: "Values", rows: [[Text("  padded\r\n"), Number(95), Number(tenth), Boolean(Bool.True)], [], [Blank, Error(DivZero), Error(NotAvailable), IsoDate("2025-02-03T12:45:00Z")], [DateTime(noon), DateTime(day)]] },
 		{ name: "Empty", rows: [] },
 	])?
 	workbook = Xlsx.open(bytes, {})?
@@ -3157,7 +3212,7 @@ expect {
 	formats = rows.last()?.cells.map(|cell| cell.style.number_format())
 	values == [
 		(1, [(1, Text("  padded\r\n")), (2, Number(Xlsx.Number.("95"))), (3, Number(tenth)), (4, Boolean(Bool.True))]),
-		(3, [(2, Error(DivZero)), (3, Error(Other("#SPILL!"))), (4, IsoDate("2025-02-03T12:45:00Z"))]),
+		(3, [(2, Error(DivZero)), (3, Error(NotAvailable)), (4, IsoDate("2025-02-03T12:45:00Z"))]),
 		(4, [(1, DateTime(noon)), (2, DateTime(day))]),
 	]
 		and formats == [Code("yyyy-mm-dd hh:mm:ss"), Code("yyyy-mm-dd")]
@@ -3191,16 +3246,17 @@ expect {
 		and Xlsx.create([{ name: "S", rows: [[IsoDate("2025-02-30")]] }]).map_ok(|_| {}) == Err(UnwritableCell({ sheet: "S", row: 1, column: 1, reason: IsoDate }))
 }
 
-## Error codes and formula text round-trip, escapes included; an Other code must read back as itself.
+## Formula text round-trips, escapes included; error codes are read as escaped, and written only as ECMA-376 defines them.
 expect {
 	cell = |column, value, formula| { column, value, formula, style: { xf: 0, format: Code("General") } }
 	workbook = Xlsx.open(Xlsx.create([{ name: "S", rows: [[Text("x")]] }])?, {})?
-	rows = [{ number: 1, cells: [cell(1, Error(Other("#SPILL!")), Formula("a\u(1)b")), cell(2, Text("t"), Formula("x\r\ny")), cell(3, Blank, Formula("_x0041_")), cell(4, Error(Other("#BAD\u(7)")), Constant)] }]
+	rows = [{ number: 1, cells: [cell(1, Error(DivZero), Formula("a\u(1)b")), cell(2, Text("t"), Formula("x\r\ny")), cell(3, Blank, Formula("_x0041_"))] }]
 	edited = workbook.sheet("S")?.with_rows(rows)?
 	written = |code| Xlsx.create([{ name: "S", rows: [[Error(Other(code))]] }]).map_ok(|_| {})
+	read = test_sheet("<s:row><s:c t='e'><s:v>#BAD_x0007_</s:v></s:c></s:row>")?
 	Xlsx.open(edited.to_bytes(), {})?.sheet("S")?.read_rows()? == rows
-		and ["", " #X", "#N/A", "#DIV/0!"].all(|code| written(code) == Err(UnwritableCell({ sheet: "S", row: 1, column: 1, reason: ErrorCode })))
-		and written("#CALC!").is_ok()
+		and read.first()?.cells.map(|c| c.value) == [Error(Other("#BAD\u(7)"))]
+		and ["", "#SPILL!", "#CALC!", "#N/A"].all(|code| written(code) == Err(UnwritableCell({ sheet: "S", row: 1, column: 1, reason: ErrorCode })))
 }
 
 ## ISO dates are dates, or dates and times with optional seconds, fraction and zone.
@@ -3226,6 +3282,14 @@ expect {
 		and sheet.contains("_x005F_x0041_")
 		and sheet.contains("&lt;&amp;&gt;")
 		and read.first()?.cells.map(|cell| cell.value) == texts.map(|text| Text(text))
+}
+
+## A number read with a leading plus sign, which Excel refuses, is written without it.
+expect {
+	signed = Xlsx.Number.from_str("+.5E1") ? |_| InvalidNumber
+	bytes = Xlsx.create([{ name: "S", rows: [[Number(signed)]] }])?
+	read = Xlsx.open(bytes, {})?.sheet("S")?.read_rows()?
+	part_text(bytes, "xl/worksheets/sheet1.xml").contains("<v>.5E1</v>") and read.first()?.cells.map(|cell| cell.value) == [Number(signed)]
 }
 
 ## Rendering a row at a time agrees with a strictly checked tree, escapes included.

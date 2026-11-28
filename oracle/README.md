@@ -6,6 +6,7 @@ repository's Roc compiler.
 ```sh
 python3 oracle/check.py
 python3 oracle/check.py --soffice /path/to/soffice
+python3 oracle/check.py --excel
 ```
 
 The harness builds the Roc test driver once and creates all input and output
@@ -54,6 +55,19 @@ files in a temporary directory.
   the text sheet and by resaving the typed sheet, compared by meaning since
   Calc keeps 15 significant digits and turns logical constants into
   formulas. The harness reports the LibreOffice version.
+
+With `--excel`, on macOS with Microsoft Excel installed, Excel opens every
+fixture, the Roc writer's workbook and every row rewrite, and saves each
+again; what Excel saved must mean what the Python reader read. Numbers and
+dates compare to 15 significant digits, an ISO date compares as the serial of
+its instant, formula cells compare only as formulas because Excel
+recalculates them, and cells an array formula or data table covers, which
+Excel fills in, are skipped. Three fixtures are valid under the standard but
+refused by Excel, and are not opened: `lexical.xlsx` (an `xsd:unsignedInt`
+or `xsd:boolean` with a plus sign or whitespace, and a number with a plus
+sign), `opc-targets.xlsx` (colons in part names), and `streamed-zip64.xlsx`
+(ZIP data descriptors with ZIP64 local headers). Their rewrites are checked,
+but for opc-targets, whose part names a rewrite keeps.
 
 The self-authored fixtures in [make_fixtures.py](make_fixtures.py) are
 regenerable with Python's standard library. They cover relationships with

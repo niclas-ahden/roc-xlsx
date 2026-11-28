@@ -49,6 +49,24 @@ def content_types(workbook, worksheets, strings=None, styles=None, calc=None):
     )
 
 
+def stylesheet(number_formats, cell_formats):
+    """A stylesheet with the font, fill, border and cell style format that
+    Excel requires, though the schema does not."""
+    return (
+        f'{XML}<styleSheet xmlns="{SHEET}">'
+        + (f'<numFmts count="{number_formats.count("<numFmt ")}">{number_formats}</numFmts>' if number_formats else "")
+        + '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        f'<cellXfs>{cell_formats}</cellXfs></styleSheet>'
+    )
+
+
+def xf(number_format):
+    return f'<xf numFmtId="{number_format}" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+
+
 def worksheet(rows, namespace=SHEET, before="", after=""):
     return f'{XML}<worksheet xmlns="{namespace}">{before}<sheetData>{rows}</sheetData>{after}</worksheet>'
 
@@ -90,7 +108,7 @@ def corpus(directory):
         "[Content_Types].xml": content_types(workbook, [data, empty], strings, styles, "custom/calcChain.xml"),
         "_rels/.rels": relationships([("root", "officeDocument", "custom/book.xml", "")]),
         workbook: f"""{XML}<s:workbook xmlns:s="{SHEET}" xmlns:link="{OFFICE}">
-  <s:workbookPr date1904="  1  "/>
+  <s:workbookPr date1904="1"/>
   <s:sheets>
     <s:sheet name="Data _x005F_x0041_ &amp; Dates" sheetId="31" link:id="data"/>
     <s:sheet name="Empty" sheetId="2" state="hidden" link:id="empty"/>
@@ -104,8 +122,9 @@ def corpus(directory):
             ("data", "worksheet", "../tabs/./table.xml", ""),
             ("calc", "calcChain", "calcChain.xml", ""),
         ]),
-        # Cells change when rows are rewritten, so the chain goes then.
-        "custom/calcChain.xml": f'{XML}<calcChain xmlns="{SHEET}"><c r="F7" i="1"/><c r="J7"/></calcChain>',
+        # Cells change when rows are rewritten, so the chain goes then. Its i
+        # is the sheetId of the data sheet.
+        "custom/calcChain.xml": f'{XML}<calcChain xmlns="{SHEET}"><c r="F7" i="31"/><c r="J7"/></calcChain>',
         strings: f"""{XML}<sst xmlns="{SHEET}" count="3" uniqueCount="2">
   <si><t xml:space="preserve">  Salam Ω  </t></si>
   <si><r><rPr><b/></rPr><t>East</t></r><r><t> &amp; West</t></r>
@@ -162,7 +181,7 @@ def corpus(directory):
     <c r="H7"><f ca="1">NOW()</f><v/></c>
     <c r="I7" s="1"><v>1234</v></c>
     <c r="J7"><f t="shared" ref="J7:J8" si="0">B7+2</f><v>3</v></c>
-    <c r="K7"><f t="array" ref=" K7:K8 ">A7:A8*2</f><v>-12500</v></c>
+    <c r="K7"><f t="array" ref="K7:K8">A7:A8*2</f><v>-12500</v></c>
     <c r="L7"><f t="dataTable" ref="L7:L8" dt2D="0" dtr="1" r1="A1"/><v>1</v></c>
     <c r="M7"><f t="dataTable" ref="M7:N8" dt2D="true" r1="A1" r2="B1" aca="0"/><v>4</v></c>
     <c r="O7"><f t="dataTable" ref="O7:O8" r1="C1" del1="1"/></c>
@@ -175,8 +194,8 @@ def corpus(directory):
     <c><v>2</v></c>
     <c r="J8"><f t="shared" si="0"/><v>2</v></c>
   </row>
-  <row r=" +9 ">
-    <c r="A9" s=" 1 "><v> +.50E+1 </v></c>
+  <row r="9">
+    <c r="A9" s="1"><v> .50E+1 </v></c>
     <c r="B9" t="b"><f>TRUE()</f><v/></c>
     <c r="C9" t="e"><v> </v></c>
     <c r="D9" t="str"><f>&quot;&quot;</f><v/></c>
@@ -290,11 +309,8 @@ def corpus(directory):
             ("sheet", "worksheet", "worksheets/sheet1.xml", ""),
             ("styles", "styles", "styles.xml", ""),
         ]),
-        dates_styles: (
-            f'{XML}<styleSheet xmlns="{SHEET}">'
-            '<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss.000"/></numFmts>'
-            '<cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="22"/><xf numFmtId="164"/></cellXfs>'
-            "</styleSheet>"
+        dates_styles: stylesheet(
+            '<numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss.000"/>', xf(0) + xf(22) + xf(164)
         ),
         dates_sheet: worksheet(
             '<row r="1">'
@@ -320,39 +336,76 @@ def corpus(directory):
     compatible_sheet = "xl/worksheets/sheet1.xml"
     compatible_styles = "xl/styles.xml"
     compatible = {
-        "[Content_Types].xml": content_types(compatible_book, [compatible_sheet], styles=compatible_styles),
+        "[Content_Types].xml": content_types(compatible_book, [compatible_sheet], styles=compatible_styles).replace(
+            "</Types>",
+            '<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/></Types>',
+        ),
         "_rels/.rels": relationships([("book", "officeDocument", compatible_book, "")]),
         compatible_book: (
             f'{XML}<workbook xmlns="{SHEET}" xmlns:r="{OFFICE}"><sheets>'
             '<sheet name="Data" sheetId="1" r:id="sheet"/><sheet name="Module" sheetId="2" r:id=""/></sheets></workbook>'
         ),
-        "xl/_rels/workbook.xml.rels": relationships([("sheet", "worksheet", "worksheets/sheet1.xml", ""), ("styles", "styles", "styles.xml", "")]),
-        compatible_styles: (
-            # A semicolon escaped or bracketed does not end the first section,
-            # a repeated id's last code stands, codes are ST_Xstrings, and era
-            # tokens, an Excel extension, are not date tokens.
-            f'{XML}<styleSheet xmlns="{SHEET}"><numFmts count="5">'
-            '<numFmt numFmtId="164" formatCode="0\\;yyyy"/><numFmt numFmtId="165" formatCode="0.0"/>'
+        "xl/_rels/workbook.xml.rels": relationships([
+            ("sheet", "worksheet", "worksheets/sheet1.xml", ""), ("styles", "styles", "styles.xml", ""),
+            ("metadata", "sheetMetadata", "metadata.xml", ""),
+        ]),
+        # The cell metadata of a dynamic array formula, as Excel writes it,
+        # which the cm attribute of G1 names.
+        "xl/metadata.xml": (
+            f'{XML}<metadata xmlns="{SHEET}" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">'
+            '<metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" '
+            'pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" '
+            'coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst>'
+            '<ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/>'
+            '</ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>'
+        ),
+        # A semicolon escaped, quoted or after a bracket token does not end the
+        # first section, a repeated id's last code stands, codes are
+        # ST_Xstrings, and era tokens, an Excel extension, are not date tokens.
+        # Excel itself accepts every code here.
+        compatible_styles: stylesheet(
+            '<numFmt numFmtId="164" formatCode="\\;yyyy"/><numFmt numFmtId="165" formatCode="0.0"/>'
             '<numFmt numFmtId="165" formatCode="yyyy_x002D_mm"/><numFmt numFmtId="166" formatCode="ggg e"/>'
-            '<numFmt numFmtId="167" formatCode="[;]0"/></numFmts><cellXfs count="7"><xf/>'
-            + alternate('<xf numFmtId="14"/><xf numFmtId="14"/>', '<xf numFmtId="2"/>')
-            + '<xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="167"/></cellXfs></styleSheet>'
+            '<numFmt numFmtId="167" formatCode="[Red]0;yyyy"/><numFmt numFmtId="168" formatCode="&quot;x;&quot;yyyy"/>',
+            xf(0) + alternate(xf(14) + xf(14), xf(2)) + xf(14) + xf(164) + xf(165) + xf(166) + xf(167) + xf(168),
         ),
         compatible_sheet: worksheet(
             '<row r="1"><c r="A1" s="1"><v>1.5</v></c><c r="B1" s="2"><v>45000</v></c><c r="C1" s="3"><v>45000</v></c>'
             '<c r="D1" s="4"><v>45000</v></c><c r="E1" s="5"><v>45000</v></c><c r="F1" s="6"><v>45000</v></c>'
             # Metadata attributes a rewrite keeps on unchanged cells.
-            '<c r="G1" cm="1"><f t="array" ref="G1:G2">A1:A2</f><v>1.5</v></c><c r="H1" vm="1"><v>2</v></c><c r="I1" ph="1" t="inlineStr"><is><t>p</t></is></c></row>'
+            '<c r="G1" cm="1"><f t="array" ref="G1">A1*2</f><v>3</v></c><c r="H1"><v>2</v></c>'
+            '<c r="I1" ph="1" t="inlineStr"><is><t>p</t></is></c><c r="J1" s="7"><v>45000</v></c></row>'
             + alternate('<row r="2"><c r="A2"><v>9</v></c></row>', '<row r="2" ht="30" customHeight="1"><c r="A2" t="inlineStr"><is><t>fallback</t></is></c></row><row r="3"/>')
             + '<row r="4"><c r="A4"><v>4</v></c>' + alternate('<c r="B4"><v>9</v></c>', alternate('<c r="C4"><v>9</v></c>', '<c r="D4"><v>4</v></c>')) + '</row>'
             + '<row r="5"><c r="A5"><f>1+1</f>' + alternate('<v>9</v>', '<v>2</v>') + '</c><c r="B5">' + alternate('<v>9</v>', '') + '</c>'
-            # Formula text and error codes are ST_Xstrings, escapes included.
-            + '<c r="C5" t="str"><f>"a_x000D_b"&amp;_x005F_x0041_</f><v>a_x000D_b_x0041_</v></c><c r="D5" t="e"><v>#BAD_x0007_</v></c></row>'
+            # Formula text is an ST_Xstring, escapes included.
+            + '<c r="C5" t="str"><f>"a_x000D_b"&amp;_x005F_x0041_</f><v>a_x000D_b_x0041_</v></c></row>'
             + alternate('<row r="6"/>', ''),
             before=f'<sheetPr {mc}/>',
         ),
     }
     write_zip(directory / "compatibility.xlsx", compatible)
+
+    # Spellings the schema allows that Excel refuses or misreads: an
+    # xsd:unsignedInt row number with a plus sign and whitespace, a number
+    # with a plus sign, and a style index padded with whitespace, which
+    # Excel reads as the default.
+    # Both readers accept them; this is the one fixture Excel cannot open.
+    lexical = {
+        "[Content_Types].xml": content_types(strict_book, [strict_sheet], styles="xl/styles.xml"),
+        "_rels/.rels": relationships([("book", "officeDocument", strict_book, "")]),
+        # An xsd:boolean with whitespace, which Excel reads as false.
+        strict_book: (
+            f'{XML}<workbook xmlns="{SHEET}" xmlns:r="{OFFICE}"><workbookPr date1904="  1  "/><sheets>'
+            '<sheet name="Lexical" sheetId="1" r:id="sheet"/></sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": relationships([
+            ("sheet", "worksheet", "worksheets/sheet1.xml", ""), ("styles", "styles", "styles.xml", ""),
+        ]),
+        "xl/styles.xml": stylesheet("", xf(0) + xf(14)),
+        strict_sheet: worksheet('<row r=" +9 "><c r="A9"><v> +.50E+1 </v></c><c r="B9"><v>+5</v></c><c r="C9" s="1"><v>1</v></c><c r="D9" s=" 1 "><v>2</v></c></row>'),
+    }
+    write_zip(directory / "lexical.xlsx", lexical)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

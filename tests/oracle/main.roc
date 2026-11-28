@@ -201,7 +201,13 @@ rewrite! = |input, output| {
 	var $book = Xlsx.open(Path.read_bytes!(input)?, {})?
 	for name in $book.sheets().map(|sheet| sheet.name()) {
 		sheet = $book.sheet(name)?
-		$book = sheet.with_rows(sheet.read_rows()?)?
+		# A sheet without a worksheet part, which Excel opens empty, has no
+		# rows to replace.
+		$book = match sheet.with_rows(sheet.read_rows()?) {
+			Ok(edited) => edited
+			Err(MissingWorksheet(_)) => $book
+			Err(error) => return Err(error)
+		}
 	}
 	Path.write_bytes!(output, $book.to_bytes())
 }
