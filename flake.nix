@@ -50,6 +50,8 @@
               pkgs.unzip
               # and to xmllint, which parses every part as XML
               pkgs.libxml2
+              # Independent workbook and package snapshots in oracle/check.py
+              pkgs.python3
             ]
             # and to LibreOffice, which opens one and reads the cells back. It is
             # 2.6 GiB and nixpkgs builds it for Linux only, which is also where CI

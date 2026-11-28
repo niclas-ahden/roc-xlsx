@@ -12,7 +12,7 @@ Archive :: { bytes : List(U8), entries : List(Zip.Entry) }.{
 
 	## Index an XLSX package. This checks the ZIP directory and the presence
 	## of the OPC content types part. Use the reader to validate workbook data.
-	## No parts are inflated by the archive API.
+	## Opening only reads the directory.
 	open : List(U8) -> Try(Archive, OpenError)
 	open = |bytes| {
 		index = Zip.entries(bytes) ? ZipRead
