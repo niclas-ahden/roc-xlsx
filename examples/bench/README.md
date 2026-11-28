@@ -2365,6 +2365,14 @@ on the mixed and formula fixtures. The fold scans the document before
 falling back to the stock collector on unsupported rows. All 134 package
 tests passed. The trial stayed local.
 
+A separate published lexical fold rejected unsupported grammar as soon as
+it reached it. Eager collection used 7.9% less CPU on numeric-wide and
+9.9% less on wide. Prefixed-wide, formula-wide, and mixed controls stayed
+within 1.4%. Adding one formula to the last cell of the numeric-wide sheet
+raised CPU by 83.7% and peak RSS from 93.8 MiB to 130.9 MiB. The collector
+replayed the full worksheet after the late rejection. All 134 package
+tests passed and all paired scan counts matched. This trial stayed local.
+
 Reapplying the prepared subtree reader to the current XLSX code with a
 local roc-parser override reduced CPU time by 42.5–49.8% on four wide
 iteration fixtures and 29.8% on mixed typed values. Shared-string open
@@ -2373,6 +2381,13 @@ rising from 104.3 MiB to 127.5 MiB. The build used the published ZIP and
 CRC32 dependencies. All 488 package and dependency tests and all 11
 workbook and LibreOffice checks passed. The prepared reader requires the
 local parser API.
+
+The prepared build's follow-up samples matched the published run counts.
+The ZIP CRC loop led wide and mixed iteration with 288 of 1,678 and 206
+of 1,669 direct samples. The prepared subtree builder followed with 278
+and 186, and lexical start-tag parsing accounted for 165 and 122. During
+shared-string open, the lexical source fold and ZIP CRC loop accounted
+for 416 and 391 of 1,669 direct samples.
 
 In five matched trials of 32 sheets with 12,500 data rows, published roc-zip
 RC5 took 1.025 s median CPU and published RC6 took 1.024 s. Wide iteration
