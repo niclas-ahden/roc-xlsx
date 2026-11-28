@@ -1016,6 +1016,16 @@ traversal profile, direct copy samples fell from 117 of 1,669 to 40 of 1,673
 main-thread samples. The cursor advance and central-record writer remained
 the two largest routines, at 453 and 277 direct samples.
 
+Moving the existing bulk central-directory estimate into the compact
+cursor, at a dense first quarter, saved 3.0% CPU on full many-entry
+traversal. The holdouts that stopped just after the reservation or after
+12,000 chunks used 5.8% and 5.2% more CPU, respectively. Long-name and
+ZIP64 traversal stayed within 0.7%, and saving the long-name workbook to
+disk used 4.6% more CPU. All 685 tests passed, including chunk parity after
+an early removal. Every timed stream matched the control bytes and passed
+CRC checks. The cursor continues to grow its directory as chunks are
+consumed.
+
 With the published ZIP dependency, unedited whole saves now write entries
 in a direct loop. Paired CPU fell by 4.1% for the 4,102-entry fixture,
 3.2% for 32,774 entries, 4.9% for long names, and 4.0% for ZIP64. The
