@@ -6,6 +6,7 @@ No downloaded spreadsheets or Excel-generated XML are used.
 
 import argparse
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
+from io import BytesIO, UnsupportedOperation
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
@@ -59,6 +60,23 @@ def write_zip(path, entries):
             archive.writestr(info, data)
 
 
+class NonSeekable(BytesIO):
+    def seek(self, *args):
+        raise UnsupportedOperation("stream has no seek")
+
+
+def write_streamed_zip(path, entries):
+    """Force data descriptors and ZIP64 local headers on a small archive."""
+    sink = NonSeekable()
+    with ZipFile(sink, "w", compression=ZIP_DEFLATED) as archive:
+        for name, data in entries.items():
+            info = ZipInfo(name, date_time=(2000, 1, 1, 0, 0, 0))
+            info.compress_type = ZIP_DEFLATED
+            with archive.open(info, "w", force_zip64=True) as entry:
+                entry.write(data.encode("utf-8") if isinstance(data, str) else data)
+    path.write_bytes(sink.getvalue())
+
+
 def corpus(directory):
     directory.mkdir(parents=True, exist_ok=True)
     workbook = "custom/book.xml"
@@ -72,7 +90,7 @@ def corpus(directory):
         workbook: f"""{XML}<s:workbook xmlns:s="{SHEET}" xmlns:link="{OFFICE}">
   <s:workbookPr date1904="1"/>
   <s:sheets>
-    <s:sheet name="Data &amp; Dates" sheetId="31" link:id="data"/>
+    <s:sheet name="Data _x005F_x0041_ &amp; Dates" sheetId="31" link:id="data"/>
     <s:sheet name="Empty" sheetId="2" state="hidden" link:id="empty"/>
   </s:sheets>
 </s:workbook>""",
@@ -158,6 +176,7 @@ def corpus(directory):
         ),
     }
     write_zip(directory / "strict.xlsx", strict)
+    write_streamed_zip(directory / "streamed-zip64.xlsx", strict)
 
     # Encode metadata in big-endian UTF-16 and the worksheet in little-endian
     # UTF-16. The explicit BOMs make these fixture bytes host-independent.

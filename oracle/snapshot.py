@@ -148,7 +148,7 @@ def snapshot(path):
                 continue
             worksheet, sheet_ns = xml(archive, part, "worksheet")
             sheets.append({
-                "name": sheet.attrib["name"], "path": part, "visibility": sheet.get("state", "visible"),
+                "name": decode_text(sheet.attrib["name"]), "path": part, "visibility": sheet.get("state", "visible"),
                 "rows": list(rows(worksheet, shared, sheet_ns)),
             })
     return {"version": VERSION, "date_system": "1904" if use_1904 else "1900", "sheets": sheets}

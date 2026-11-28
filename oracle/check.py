@@ -27,7 +27,24 @@ CREATED = [
     ["_x0041_", "a\rb"],
     ["", "a\x07b"],
 ]
-CALC_INPUT = [["Item", "Quantity"], ["Notebook", "4"], ["Pencil", "5"]]
+# Independently known content of calc-fixture.fods.
+CALC_INPUT = [
+    ("Source & calc", {
+        "A1": ("text", "Item", None),
+        "B1": ("text", "Quantity", None),
+        "C1": ("text", "Double", None),
+        "D1": ("text", "Ready", None),
+        "A2": ("text", "Notebook", None),
+        "B2": ("number", 4.0, None),
+        "C2": ("number", 8.0, "B2*2"),
+        "D2": ("boolean", True, None),
+        "A3": ("text", "Pencil Ω", None),
+        "B3": ("number", 5.0, None),
+        "C3": ("number", 10.0, "B3*2"),
+        "D3": ("boolean", False, None),
+    }),
+    ("Lookup Ω", {"D3": ("text", "Second sheet", None)}),
+]
 
 
 def run(*command):
@@ -160,22 +177,39 @@ def csv_rows(path):
         return list(csv.reader(stream))
 
 
+def calc_data(path):
+    # Ignore storage differences such as numeric spellings and style indexes
+    # when comparing semantically identical output from different Calc builds.
+    sheets = []
+    for sheet in snapshot(path)["sheets"]:
+        cells = {}
+        for row in sheet["rows"]:
+            for cell in row["cells"]:
+                kind, value, formula = cell["kind"], cell["value"], cell["formula"]
+                if kind == "blank" and formula is None:
+                    continue
+                if kind == "number":
+                    value = float(value)
+                formula_text = formula["text"] if formula is not None else None
+                cells[cell["reference"]] = (kind, value, formula_text)
+        sheets.append((sheet["name"], cells))
+    return sheets
+
+
 def check_libreoffice(soffice, work, driver, created, rewritten):
     print(run(soffice, "--version").strip(), flush=True)
-    sources = work / "calc-source"
-    sources.mkdir()
-    csv_source = sources / "calc.csv"
-    with csv_source.open("w", newline="", encoding="utf-8") as stream:
-        csv.writer(stream).writerows(CALC_INPUT)
-    calc_book = convert(soffice, work, csv_source, "xlsx", work / "calc-created")
-    calc_snapshot = snapshot(calc_book)
-    actual = [[str(cell["value"]) for cell in row["cells"]] for row in calc_snapshot["sheets"][0]["rows"]]
-    same("LibreOffice writer against source data", CALC_INPUT, actual)
+    source = ROOT / "oracle" / "calc-fixture.fods"
+    calc_book = convert(soffice, work, source, "xlsx", work / "calc-created")
+    same("LibreOffice writer against source data", CALC_INPUT, calc_data(calc_book))
     repacked = validate(driver, calc_book, rewritten)["repack-stream"]
-    csv_filter = "csv:Text - txt - csv (StarCalc):44,34,76,1"
     converted = work / "calc-verified"
-    same("LibreOffice reads its repacked workbook", CALC_INPUT,
-         csv_rows(convert(soffice, work, repacked, csv_filter, converted)))
+    # Calc can change its own XLSX representation when it opens and resaves
+    # the file (for example, logical constants can become TRUE()/FALSE()).
+    # Compare what it reads from the original and repacked versions.
+    calc_resaved = convert(soffice, work, calc_book, "xlsx", converted)
+    repacked_resaved = convert(soffice, work, repacked, "xlsx", converted)
+    same("LibreOffice reads its repacked workbook", calc_data(calc_resaved), calc_data(repacked_resaved))
+    csv_filter = "csv:Text - txt - csv (StarCalc):44,34,76,1"
     same("LibreOffice reads the Roc-generated workbook", CREATED,
          csv_rows(convert(soffice, work, created, csv_filter, converted)))
     print("PASS LibreOffice reads Roc output and Roc reads LibreOffice output", flush=True)
