@@ -1814,23 +1814,29 @@ cell_value = |context, is_date, kind, raw, inline| {
 				Err(InvalidIndex) => Err(SharedStringIndex)
 			}
 		}
+		"b" => {
+			return match raw {
+				Ok("0") | Ok("false") => Ok(Boolean(Bool.False))
+				Ok("1") | Ok("true") => Ok(Boolean(Bool.True))
+				Ok(other) => match trim_xml_space(other) {
+					"" => Ok(Blank)
+					"0" | "false" => Ok(Boolean(Bool.False))
+					"1" | "true" => Ok(Boolean(Bool.True))
+					_ => Err(Value)
+				}
+				Err(_) => Ok(Blank)
+			}
+		}
 		_ => {}
 	}
 
 	# An empty cache carries no typed value. String caches above distinguish
 	# a missing element from an explicitly cached empty string.
 	value = trim_xml_space(raw ?? "")
-	if value.is_empty() and ["b", "e", "d"].contains(kind) {
+	if value.is_empty() and (kind == "e" or kind == "d") {
 		return Ok(Blank)
 	}
 	match kind {
-		"b" => {
-			match value {
-				"0" | "false" => Ok(Boolean(Bool.False))
-				"1" | "true" => Ok(Boolean(Bool.True))
-				_ => Err(Value)
-			}
-		}
 		"e" => Ok(Error(cell_error(decode_xstring(value))))
 		# A date cell holds an ISO 8601 date or date and time (18.17.4).
 		"d" => if (is_iso_date(value)) Ok(IsoDate(value)) else Err(Value)
@@ -2756,6 +2762,17 @@ expect {
 	test_worksheet("<s:sheetData/>", {}) == Ok([])
 		and test_worksheet("<s:row/>", {}) == Err(InvalidContainer({ part: "separate/data.xml", name: "sheetData", reason: Missing }))
 		and test_worksheet("<s:sheetData><s:row/></s:sheetData><s:sheetData/>", {}) == Err(InvalidContainer({ part: "separate/data.xml", name: "sheetData", reason: Duplicate }))
+}
+
+## Canonical boolean digits and padded boolean strings keep the same values.
+expect {
+	row = test_sheet("<s:row><s:c t='b'><s:v> 0 </s:v></s:c><s:c t='b'><s:v> 1 </s:v></s:c><s:c t='b'><s:v>false</s:v></s:c><s:c t='b'><s:v> true </s:v></s:c><s:c t='b'/></s:row>")?.first()?
+	row.cells.map(|cell| cell.value) == [Boolean(Bool.False), Boolean(Bool.True), Boolean(Bool.False), Boolean(Bool.True), Blank]
+		and ["2", "TRUE", "\u(00a0)1"].all(
+			|boolean|
+				test_sheet("<s:row><s:c t='b'><s:v>${boolean}</s:v></s:c></s:row>")
+					== Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: Value })),
+		)
 }
 
 ## The shared-string scanner preserves item indices, XML text fragments and rich runs.
