@@ -1087,11 +1087,48 @@ chunks and 30 times as much for 12,000 as the separate iterators.
 Many-entry streamed save used 5.2% more CPU. All three passed the 128
 package tests and remained local.
 
+Capturing only the fields needed by the edited iterator, while retaining
+two callbacks, used 0.9–1.3% less CPU on full traversal. The selected
+implementation uses one callback and separate copy and edit steps. In
+six matched release runs it used 12.7–13.8% less CPU on full traversal
+and 15.6–16.1% less on the two partial traversals than the two-callback
+implementation. Many-entry and long-name streamed saves used 0.9% and
+2.4% more CPU in the same comparison.
+
+Against the earlier build before the iterator split, the selected
+implementation used 7.6–8.5% less CPU on full traversal across the
+many-entry, long-name, and ZIP64 archives. These matched runs made
+24 passes through each archive. Mixed full traversal and many-entry
+whole repacks stayed within 1% of the two-callback implementation.
+In the matched 480-pass profiles, direct copy samples fell from
+209 of 1,518 to 112 of 1,664 after the shared callback change.
+
+After replacing a worksheet cell, traversal used 12.1% less CPU for the
+many-entry archive and 10.6% less for ZIP64. The corresponding streamed
+saves used 2.4% and 4.9% more CPU. The mixed archive changed by less than
+0.4% in both modes. All 128 package tests and 11 LibreOffice checks
+passed. Every edited stream matched the control bytes and passed CRC
+verification.
+
 On top of the published ZIP source directly, the four-appends local
 header used 2.4–2.9% less CPU on full traversal, 3.9–4.2% less for the
 two partial traversals, and 2.9% less for many-entry whole repacks.
 All 244 package and dependency tests passed. Each timed save matched
 byte for byte and passed CRC checks. This also uses a local ZIP override.
+
+On that packed-header build, detecting duplicate write paths with a
+single set insertion saved a further 4.6–5.4% CPU on full traversal,
+6.2–6.3% on partial traversal, and 2.0–3.1% on streamed saves.
+The 245 tests include duplicate-path details, invalid-path error order,
+and continued use of a writer after a rejected insertion. Timed ZIP and
+ZIP64 files matched byte for byte and passed CRC checks.
+Direct samples in Wyhash and its feed routine fell from 285 of 1,663
+to 197 of 1,669 in matched full-traversal profiles.
+
+With the selected XLSX iterator, those two local ZIP changes together
+saved 7.8–8.7% CPU on full traversal, 4.6% on the many-entry whole
+repack, and 0.8–3.2% on streamed saves. This combined build also passed
+all 245 tests and wrote byte-identical archives with valid CRCs.
 
 Against its matched compact-and-bulk baseline, a 32-bit ordinal table
 kept ordinary open CPU within 2%. At 98,304 entries it used 2.7% less CPU
