@@ -12,3 +12,6 @@ generated-docs/
 
 # Written by examples/main.roc
 example.xlsx
+
+# Fuzz executables, corpora and reports
+.roc-fuzz/

@@ -1,6 +1,7 @@
 #!/usr/bin/env roc
-## Run package expects, the writer integration tests, and the independent
-## workbook snapshots and archive round-trip oracles. The flake's dev shell
+## Run package expects, the fuzz targets' smoke run, the writer integration
+## tests, and the independent workbook snapshots and archive round-trip
+## oracles. The flake's dev shell
 ## provides the external tools. On Linux it also includes LibreOffice.
 ##
 ##     nix develop -c ./tests.roc
@@ -15,6 +16,9 @@ import pf.Stdout
 main! = |_| {
 	Stdout.line!("== unit tests")?
 	run!("roc", ["test", "package/main.roc"])?
+
+	Stdout.line!("== fuzz targets: searches, proofs, examples and a short exploration")?
+	run!("roc", ["fuzz/smoke.roc"])?
 
 	Stdout.line!("== integration tests against a real ZIP reader")?
 	run!("roc", ["tests/integration_test.roc"])?

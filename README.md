@@ -98,6 +98,8 @@ See [examples/repackage](examples/repackage/main.roc) for a runnable program.
 
 Run `./tests.roc` in the development shell for the package tests and independent workbook snapshots. The Python oracle compares decoded rows and cells, checks that both round-trip paths preserve every part and its compressed payload, and runs interoperability checks when LibreOffice is available.
 
+`./tests.roc` also runs `fuzz/smoke.roc`, which checks every [roc-fuzz](https://github.com/lukewilliamboswell/roc-fuzz) target under `fuzz/` on Apple Silicon macOS and x86-64 Linux: a reference model of sparse row and cell coordinates, searched exhaustively over short grids; proofs that the coordinate arithmetic cannot overflow; and a save round trip with allocation ceilings for the chunked writer. Each target's source explains its property and how to run a longer campaign.
+
 The [worksheet benchmark](examples/bench/README.md) includes a reproducible fixture and commands to sample the reader.
 
 ## How it is built
