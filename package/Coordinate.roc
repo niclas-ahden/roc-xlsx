@@ -1,0 +1,77 @@
+## Worksheet coordinates: Excel's grid bounds and A1 cell references. The
+## reader and the writer both use these, so a bound has one home.
+Coordinate :: [].{
+
+	## The last row Excel opens, 1,048,576.
+	max_row : U32
+	max_row = 1_048_576
+
+	## The last column Excel opens, XFD.
+	max_column : U32
+	max_column = 16_384
+
+	## Append a decimal digit to a row number. A row number within bounds
+	## times ten plus nine cannot overflow, so the bound check is exact.
+	row_step : U32, U8 -> Try(U32, [OutOfRange])
+	row_step = |row, digit| {
+		next = row * 10 + (digit - '0').to_u32()
+		if next > Coordinate.max_row Err(OutOfRange) else Ok(next)
+	}
+
+	## Append a column letter, `A` to `Z`, to a column number in bijective
+	## base 26. A column within bounds times 26 plus 26 cannot overflow.
+	column_step : U32, U8 -> Try(U32, [OutOfRange])
+	column_step = |column, letter| {
+		next = column * 26 + (letter - 'A').to_u32() + 1
+		if next > Coordinate.max_column Err(OutOfRange) else Ok(next)
+	}
+
+	## Parse an A1 reference with uppercase letters and no `$` markers.
+	parse : Str -> Try({ row : U32, column : U32 }, [BadReference])
+	parse = |text| {
+		var $column = 0.U32
+		var $row = 0.U32
+		var $reading_row = Bool.False
+		for byte in text.to_utf8() {
+			if byte >= '0' and byte <= '9' and $column > 0 {
+				$reading_row = Bool.True
+				$row = Coordinate.row_step($row, byte) ? |_| BadReference
+			} else if !$reading_row and byte >= 'A' and byte <= 'Z' {
+				$column = Coordinate.column_step($column, byte) ? |_| BadReference
+			} else {
+				return Err(BadReference)
+			}
+		}
+		if $row == 0 {
+			Err(BadReference)
+		} else {
+			Ok({ row: $row, column: $column })
+		}
+	}
+
+	## The letters of a one-based column: 1 is `A`, 27 is `AA`.
+	column_letters : U32 -> Str
+	column_letters = |column| {
+		# The worksheet column bound gives a maximum of three letters.
+		var $number = column
+		var $letters = List.with_capacity(3)
+		while $number > 0 {
+			zero_based = $number - 1
+			$letters = $letters.prepend('A' + (zero_based % 26).to_u8_wrap())
+			$number = zero_based // 26
+		}
+		Str.from_utf8_lossy($letters)
+	}
+
+	## The A1 reference of a one-based row and column.
+	reference : { row : U32, column : U32 } -> Str
+	reference = |{ row, column }| "${Coordinate.column_letters(column)}${row.to_str()}"
+}
+
+expect ["A", "B", "Z", "AA", "AB", "AZ", "BA", "ZZ", "AAA", "AAB", "XFD", "ZZZ", "AAAA"] == [1, 2, 26, 27, 28, 52, 53, 702, 703, 704, 16_384, 18_278, 18_279].map(Coordinate.column_letters)
+
+expect Coordinate.parse("XFD1048576") == Ok({ row: 1_048_576, column: 16_384 })
+
+expect ["XFE1", "A1048577", "A0", "A", "1", "a1", "$A$1", "A1B", "AAAAAAAAAAAAAAA1"].all(|text| Coordinate.parse(text) == Err(BadReference))
+
+expect Coordinate.reference({ row: 7, column: 16_384 }) == "XFD7"

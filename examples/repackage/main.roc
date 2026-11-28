@@ -9,7 +9,7 @@ import cli.File
 import cli.OsStr
 import cli.Path
 import cli.Stderr
-import xlsx.Reader
+import xlsx.Xlsx
 
 main! : List(OsStr) => Try({}, _)
 main! = |args| {
@@ -20,7 +20,7 @@ main! = |args| {
 			return Err(Usage)
 		}
 	}
-	workbook = Reader.open(Path.read_bytes!(input)?)?
+	workbook = Xlsx.open(Path.read_bytes!(input)?)?
 	File.with_writer!(
 		output,
 		Truncate,

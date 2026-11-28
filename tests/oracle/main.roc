@@ -7,7 +7,6 @@ import pf.File
 import pf.OsStr
 import pf.Path
 import pf.Stdout
-import xlsx.Reader
 import xlsx.Xlsx
 
 # Line records carry arbitrary Unicode, whitespace, and control characters as
@@ -28,11 +27,11 @@ main! = |args| {
 			output = Path.from_os_str(to)
 			match OsStr.to_str_try(command) {
 				Ok("repack") => {
-					book = Reader.open(Path.read_bytes!(input)?)?
+					book = Xlsx.open(Path.read_bytes!(input)?)?
 					Path.write_bytes!(output, book.to_bytes())
 				}
 				Ok("repack-stream") => {
-					book = Reader.open(Path.read_bytes!(input)?)?
+					book = Xlsx.open(Path.read_bytes!(input)?)?
 					File.with_writer!(
 						output,
 						Truncate,
@@ -53,7 +52,7 @@ main! = |args| {
 }
 
 snapshot! = |input| {
-	book = Reader.open(Path.read_bytes!(input)?)?
+	book = Xlsx.open(Path.read_bytes!(input)?)?
 	Stdout.line!("roc-xlsx-snapshot/1")?
 	epoch = match book.date_system() {
 		Date1900 => "1900"
@@ -81,7 +80,7 @@ snapshot! = |input| {
 	Ok({})
 }
 
-cell_line! : Reader.Cell => Try({}, _)
+cell_line! : Xlsx.Cell => Try({}, _)
 cell_line! = |cell| {
 	{ kind, value } = match cell.value {
 		Blank => { kind: "blank", value: "" }

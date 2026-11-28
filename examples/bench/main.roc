@@ -6,14 +6,14 @@ app [main!] {
 import pf.OsStr
 import pf.Path
 import pf.Stdout
-import xlsx.Reader
+import xlsx.Xlsx
 
 Counts : { rows : U64, cells : U64, row_sum : U64 }
 
 empty_counts : Counts
 empty_counts = { rows: 0, cells: 0, row_sum: 0 }
 
-count_row : Counts, Reader.Row -> Counts
+count_row : Counts, Xlsx.Row -> Counts
 count_row = |counts, row| {
 	rows: counts.rows + 1,
 	cells: counts.cells + row.cells.len(),
@@ -51,7 +51,7 @@ bench_open! = |bytes, iterations| {
 	var $sheets = 0.U64
 	var $completed = 0.U32
 	while $completed < iterations {
-		workbook = Reader.open(bytes)?
+		workbook = Xlsx.open(bytes)?
 		$sheets = $sheets + workbook.sheets().len()
 		$completed = $completed + 1
 	}
@@ -59,7 +59,7 @@ bench_open! = |bytes, iterations| {
 }
 
 bench_scan! = |bytes, iterations, mode| {
-	workbook = Reader.open(bytes)?
+	workbook = Xlsx.open(bytes)?
 	sheet = workbook.sheets().get(0) ? |_| NoSheets
 	var $completed = 0
 	var $counts = empty_counts
