@@ -139,7 +139,7 @@ def snapshot(path):
         workbook_path = parts[workbook_target.translate(ASCII_LOWER)]
         workbook, ns = xml(archive, workbook_path, "workbook")
         properties = workbook.find("s:workbookPr", ns)
-        use_1904 = properties is not None and properties.get("date1904") in ("1", "true")
+        use_1904 = properties is not None and properties.get("date1904", "").strip(" \t\r\n") in ("1", "true")
         rels = relationships(archive, parts, workbook_path)
         shared = []
         if targets := typed_targets(rels, "sharedStrings"):

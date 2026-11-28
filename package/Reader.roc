@@ -172,7 +172,10 @@ Reader :: [].{
 			["workbook", "workbookPr"],
 			AnyContainers,
 			Date1900,
-			|_, element| Ok(if (["true", "1"].contains(attribute(element.attributes, "date1904") ?? "0")) Date1904 else Date1900),
+			|_, element| {
+				date1904 = trim_xml_space(attribute(element.attributes, "date1904") ?? "0")
+				Ok(if (date1904 == "true" or date1904 == "1") Date1904 else Date1900)
+			},
 		)?
 		strings = match relation_by_type(workbook_rels.path, relationships, "sharedStrings")? {
 			Ok(rel) => {
@@ -351,7 +354,7 @@ relationship_part = |source| {
 
 resolve_target : Str, Relationship -> Try(Str, Reader.ReadError)
 resolve_target = |source, rel| {
-	target = rel.target.trim()
+	target = trim_xml_space(rel.target)
 	invalid = InvalidPartTarget({ source, target: rel.target })
 	if rel.mode != "Internal" or target.is_empty() or target.starts_with("//") or target.contains("#") or target.contains("?") or target.contains("\\") {
 		return Err(invalid)

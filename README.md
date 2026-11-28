@@ -62,6 +62,8 @@ Rows and columns are one-based. Only rows and cells present in the worksheet XML
 
 `workbook.read_rows(sheet)` collects a sheet into a list. The fold keeps the input archive, shared strings and one inflated worksheet in memory, then reads the XML one row at a time. `Reader.open_with(bytes, limits)` lets callers set bounds on inflation and XML parsing.
 
+The reader reports `UnsupportedWorksheetMarkup` when it encounters `mc:AlternateContent` wrapping grid data at a worksheet, row, or cell boundary. Archive repackaging preserves the original markup.
+
 ## Repackaging workbooks
 
 `Reader.archive(workbook)` returns the indexed package for round trips. Pass it to `Archive.repack` for a fresh ZIP containing the same XLSX parts, including styles and other workbook data outside the row model. Use `Archive.writer` and `Archive.next` to write each ZIP entry and the final directory directly to a sink. The repackager transfers the compressed payloads directly and rebuilds the ZIP headers.

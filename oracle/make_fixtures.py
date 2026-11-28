@@ -88,7 +88,7 @@ def corpus(directory):
         "[Content_Types].xml": content_types(workbook, [data, empty], strings, styles),
         "_rels/.rels": relationships([("root", "officeDocument", "custom/book.xml", "")]),
         workbook: f"""{XML}<s:workbook xmlns:s="{SHEET}" xmlns:link="{OFFICE}">
-  <s:workbookPr date1904="1"/>
+  <s:workbookPr date1904="  1  "/>
   <s:sheets>
     <s:sheet name="Data _x005F_x0041_ &amp; Dates" sheetId="31" link:id="data"/>
     <s:sheet name="Empty" sheetId="2" state="hidden" link:id="empty"/>
