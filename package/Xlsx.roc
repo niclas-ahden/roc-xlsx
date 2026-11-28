@@ -1,4 +1,4 @@
-## Read, save and create XLSX spreadsheets.
+## Read, edit, save and create XLSX spreadsheets.
 ##
 ## ```roc
 ## workbook = Xlsx.open(bytes, {})?
@@ -10,14 +10,16 @@
 ## 	}
 ## }
 ##
-## saved = workbook.to_bytes()
-## created = Xlsx.create({ headers: ["Name", "Score"], rows: [["Alice", "95"]] })
+## edited = sheet.with_rows(sheet.read_rows()?.drop_first(1))?
+## saved = edited.to_bytes()
+##
+## created = Xlsx.create([{ name: "Scores", rows: [[Text("Alice"), Number(95)]] }])?
 ## ```
 ##
 ## Rows and columns are one-based, and only rows and cells present in the
 ## file are read, so gaps stay sparse. Saving copies every part of the
-## original package unchanged, including the styles, charts and other
-## workbook data outside the row model.
+## original package an edit did not change, including the styles, charts
+## and other workbook data outside the row model.
 import parser.Xml
 import parser.XmlNs
 import xml.Document
@@ -69,7 +71,7 @@ Xlsx :: [].{
 
 		## A number for a cell. A cell holds a finite double.
 		from_f64 : F64 -> Try(Number, [NotFinite])
-		from_f64 = |value| if value.is_finite() Ok(Number.(value.to_str())) else Err(NotFinite)
+		from_f64 = |value| if (value.is_finite()) Ok(Number.(value.to_str())) else Err(NotFinite)
 
 		## A number for a cell, spelled as the decimal it is. The cell holds
 		## the nearest double.
@@ -79,7 +81,7 @@ Xlsx :: [].{
 		## Parse a number as a worksheet spells one: an `xsd:double` such as
 		## `-6.25E+3`, finite.
 		from_str : Str -> Try(Number, [InvalidNumber])
-		from_str = |text| if is_double(text) Ok(Number.(text)) else Err(InvalidNumber)
+		from_str = |text| if (is_double(text)) Ok(Number.(text)) else Err(InvalidNumber)
 
 		## Number literals, as in `Number(95)` or `Number(0.1)`.
 		from_numeral : Numeral -> Try(Number, [InvalidNumeral(Str)])
@@ -620,7 +622,7 @@ serial_parts = |serial, system| {
 	}
 	whole = serial.floor_to_i64_try() ? |_| OutOfRange
 	rounded = ((serial - whole.to_f64()) * 86_400_000 + 0.5).floor_to_i64_try() ? |_| OutOfRange
-	{ days, millis } = if rounded == 86_400_000 { days: whole + 1, millis: 0 } else { days: whole, millis: rounded }
+	{ days, millis } = if (rounded == 86_400_000) { days: whole + 1, millis: 0 } else { days: whole, millis: rounded }
 	time = {
 		hour: (millis // 3_600_000).to_u8_wrap(),
 		minute: ((millis // 60_000) % 60).to_u8_wrap(),
@@ -666,7 +668,7 @@ parts_serial = |parts| {
 			}
 			since_epoch = days_from_civil(year, month, day)
 			serial = since_epoch + 25_569
-			if serial < 61 serial - 1 else serial
+			if (serial < 61) serial - 1 else serial
 		}
 	millis = ((parts.hour.to_u64() * 60 + parts.minute.to_u64()) * 60 + parts.second.to_u64()) * 1000 + parts.millisecond.to_u64()
 	if millis == 0 {
@@ -696,11 +698,11 @@ days_in_month = |year, month|
 # Hinnant's chrono-compatible algorithms.
 days_from_civil : U16, U8, U8 -> I64
 days_from_civil = |year, month, day| {
-	y = year.to_i64() - (if month <= 2 1 else 0)
-	era = (if y >= 0 y else y - 399) // 400
+	y = year.to_i64() - (if (month <= 2) 1 else 0)
+	era = (if (y >= 0) y else y - 399) // 400
 	year_of_era = y - era * 400
 	m = month.to_i64()
-	day_of_year = (153 * (if m > 2 m - 3 else m + 9) + 2) // 5 + day.to_i64() - 1
+	day_of_year = (153 * (if (m > 2) m - 3 else m + 9) + 2) // 5 + day.to_i64() - 1
 	day_of_era = year_of_era * 365 + year_of_era // 4 - year_of_era // 100 + day_of_year
 	era * 146_097 + day_of_era - 719_468
 }
@@ -708,14 +710,14 @@ days_from_civil = |year, month, day| {
 civil_from_days : I64 -> { year : U16, month : U8, day : U8 }
 civil_from_days = |since_epoch| {
 	z = since_epoch + 719_468
-	era = (if z >= 0 z else z - 146_096) // 146_097
+	era = (if (z >= 0) z else z - 146_096) // 146_097
 	day_of_era = z - era * 146_097
 	year_of_era = (day_of_era - day_of_era // 1460 + day_of_era // 36_524 - day_of_era // 146_096) // 365
 	day_of_year = day_of_era - (365 * year_of_era + year_of_era // 4 - year_of_era // 100)
 	mp = (5 * day_of_year + 2) // 153
 	day = day_of_year - (153 * mp + 2) // 5 + 1
-	month = if mp < 10 mp + 3 else mp - 9
-	year = year_of_era + era * 400 + (if month <= 2 1 else 0)
+	month = if (mp < 10) mp + 3 else mp - 9
+	year = year_of_era + era * 400 + (if (month <= 2) 1 else 0)
 	{ year: year.to_u16_wrap(), month: month.to_u8_wrap(), day: day.to_u8_wrap() }
 }
 
@@ -797,7 +799,6 @@ open_parts = |bytes, limits| {
 	metadata = { workbook: workbook_part.path, relationships: workbook_rels.path, calc_chain: calc_chain(workbook_part.path, relationships)? }
 	Ok({ archive: source, worksheets, context, metadata })
 }
-
 
 Relationship : { kind : Str, target : Str, mode : Str }
 
@@ -1160,19 +1161,17 @@ walker = |part, limits, family, names, containers| {
 	props : Xml.ReaderProps
 	props = { max_depth: limits.max_xml_depth, max_elements: limits.max_xml_elements, max_attributes: limits.max_xml_attributes }
 	reader = XmlNs.reader(part.text, props) ? |error| xml_failure(part.path, error)
-	Ok(
-		{
-			reader,
-			part: part.path,
-			family,
-			names,
-			check_worksheet: containers == WorksheetGrid,
-			depth: 0,
-			matched: 0,
-			saw_container: Bool.False,
-			worksheet_alternate: Bool.False,
-		},
-	)
+	Ok({
+		reader,
+		part: part.path,
+		family,
+		names,
+		check_worksheet: containers == WorksheetGrid,
+		depth: 0,
+		matched: 0,
+		saw_container: Bool.False,
+		worksheet_alternate: Bool.False,
+	})
 }
 
 walk_next : Walker -> Try([Found(ElementData, Walker), Finished], Failure)
@@ -1474,7 +1473,7 @@ cell_value = |context, is_date, kind, raw, inline| {
 		}
 		"e" => Ok(Error(cell_error(value)))
 		# A date cell holds an ISO 8601 date or date and time (18.17.4).
-		"d" => if is_iso_date(value) Ok(IsoDate(value)) else Err(Value)
+		"d" => if (is_iso_date(value)) Ok(IsoDate(value)) else Err(Value)
 		_ => Err(Type)
 	}
 }
@@ -2198,7 +2197,7 @@ sheet_name_problem = |name| {
 # The length Excel counts: UTF-16 code units.
 utf16_length : Str -> U64
 utf16_length = |text|
-	text.to_utf8().fold(0, |count, byte| if byte >= 0xF0 count + 2 else if byte >= 0x80 and byte < 0xC0 count else count + 1)
+	text.to_utf8().fold(0, |count, byte| if (byte >= 0xF0) count + 2 else if (byte >= 0x80 and byte < 0xC0) count else count + 1)
 
 # YYYY-MM-DD, optionally followed by Thh:mm, seconds, a fraction of a
 # second, and Z or an offset (ISO 8601's extended format).
@@ -2283,7 +2282,7 @@ formula_problem = |formula| {
 					RowAndColumn(both) => Coordinate.parse(both.row).is_ok() and Coordinate.parse(both.column).is_ok()
 				}
 	}
-	if valid Ok({}) else Err(Formula)
+	if (valid) Ok({}) else Err(Formula)
 }
 
 # A created worksheet: rows of values from A1, blanks left out. Each row is
@@ -2546,11 +2545,11 @@ marks = |part, limits| {
 				Start({ name, attributes, span, empty }) => {
 					kept = state.depth <= 2
 					mark = { depth: state.depth, name, attributes: if (kept) attributes else [], start: span.start, tag_end: span.end, end: span.end }
-					marked = if kept state.marks.append(mark) else state.marks
+					marked = if (kept) state.marks.append(mark) else state.marks
 					if empty {
 						{ ..state, marks: marked }
 					} else {
-						opened = if kept Kept(state.marks.len()) else Skipped
+						opened = if (kept) Kept(state.marks.len()) else Skipped
 						{ ..state, marks: marked, depth: state.depth + 1, open: state.open.append(opened) }
 					}
 				}
@@ -2870,12 +2869,10 @@ expect {
 	tenth = Xlsx.Number.from_dec(0.1)
 	noon = Xlsx.DateTime.from_parts({ year: 2025, month: 2, day: 3, hour: 12 }) ?? crash "a valid date"
 	day = Xlsx.DateTime.from_parts({ year: 1900, month: 2, day: 29 }) ?? crash "a valid date"
-	bytes = Xlsx.create(
-		[
-			{ name: "Values", rows: [[Text("  padded\r\n"), Number(95), Number(tenth), Boolean(Bool.True)], [], [Blank, Error(DivZero), Error(Other("#SPILL!")), IsoDate("2025-02-03T12:45:00Z")], [DateTime(noon), DateTime(day)]] },
-			{ name: "Empty", rows: [] },
-		],
-	)?
+	bytes = Xlsx.create([
+		{ name: "Values", rows: [[Text("  padded\r\n"), Number(95), Number(tenth), Boolean(Bool.True)], [], [Blank, Error(DivZero), Error(Other("#SPILL!")), IsoDate("2025-02-03T12:45:00Z")], [DateTime(noon), DateTime(day)]] },
+		{ name: "Empty", rows: [] },
+	])?
 	workbook = Xlsx.open(bytes, {})?
 	rows = workbook.sheet("Values")?.read_rows()?
 	values = rows.map(|row| (row.number, row.cells.map(|cell| (cell.column, cell.value))))
@@ -2958,16 +2955,14 @@ edit_fixture : Str -> List(U8)
 edit_fixture = |workbook_children| {
 	office = office_rel_ns
 	namespace = sheet_ns
-	Archive.create(
-		[
-			{ path: "[Content_Types].xml", content: "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'><Override PartName='/calc.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml'/><Override PartName='/book.xml' ContentType='x'/></Types>".to_utf8() },
-			{ path: "_rels/.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='r1' Type='${office}/officeDocument' Target='book.xml'/></Relationships>".to_utf8() },
-			{ path: "book.xml", content: "<x:workbook xmlns:x='${namespace}' xmlns:r='${office}'>${workbook_children}</x:workbook>".to_utf8() },
-			{ path: "_rels/book.xml.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='s' Type='${office}/worksheet' Target='s.xml'/><Relationship Id='c' Type='${office}/calcChain' Target='calc.xml'/></Relationships>".to_utf8() },
-			{ path: "calc.xml", content: "<calcChain xmlns='${namespace}'><c r='B1' i='1'/></calcChain>".to_utf8() },
-			{ path: "s.xml", content: "<x:worksheet xmlns:x='${namespace}' xmlns:e='urn:e'><x:dimension ref='A1:B2'/><x:cols><x:col min='1' max='1' width='20'/></x:cols><x:sheetData><x:row r='1' spans='1:2' ht='30' e:custom='k&amp;'><x:c r='A1' t='inlineStr'><x:is><x:t>old</x:t></x:is></x:c><x:c r='B1'><x:f>A1</x:f><x:v>1</x:v></x:c></x:row><x:row r='2'><x:c r='A2'><x:v>2</x:v></x:c></x:row></x:sheetData><x:mergeCells count='1'><x:mergeCell ref='A1:B1'/></x:mergeCells></x:worksheet>".to_utf8() },
-		],
-	)
+	Archive.create([
+		{ path: "[Content_Types].xml", content: "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'><Override PartName='/calc.xml' ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml'/><Override PartName='/book.xml' ContentType='x'/></Types>".to_utf8() },
+		{ path: "_rels/.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='r1' Type='${office}/officeDocument' Target='book.xml'/></Relationships>".to_utf8() },
+		{ path: "book.xml", content: "<x:workbook xmlns:x='${namespace}' xmlns:r='${office}'>${workbook_children}</x:workbook>".to_utf8() },
+		{ path: "_rels/book.xml.rels", content: "<Relationships xmlns='${relationships_ns}'><Relationship Id='s' Type='${office}/worksheet' Target='s.xml'/><Relationship Id='c' Type='${office}/calcChain' Target='calc.xml'/></Relationships>".to_utf8() },
+		{ path: "calc.xml", content: "<calcChain xmlns='${namespace}'><c r='B1' i='1'/></calcChain>".to_utf8() },
+		{ path: "s.xml", content: "<x:worksheet xmlns:x='${namespace}' xmlns:e='urn:e'><x:dimension ref='A1:B2'/><x:cols><x:col min='1' max='1' width='20'/></x:cols><x:sheetData><x:row r='1' spans='1:2' ht='30' e:custom='k&amp;'><x:c r='A1' t='inlineStr'><x:is><x:t>old</x:t></x:is></x:c><x:c r='B1'><x:f>A1</x:f><x:v>1</x:v></x:c></x:row><x:row r='2'><x:c r='A2'><x:v>2</x:v></x:c></x:row></x:sheetData><x:mergeCells count='1'><x:mergeCell ref='A1:B1'/></x:mergeCells></x:worksheet>".to_utf8() },
+	])
 }
 
 ## An edit replaces the rows, keeping the rest of the worksheet and each row's attributes.

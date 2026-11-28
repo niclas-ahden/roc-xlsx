@@ -89,6 +89,11 @@ switching to row-at-a-time rendering gave median peak RSS of 278.9 MiB and
 42.2 MiB. Median wall time went from 0.89 s to 0.78 s. The XLSX output was
 byte-identical across both builds.
 
+The writer now takes typed values on any number of sheets and checks each
+cell before rendering its row. Three runs of the same benchmark gave a peak
+RSS of 46.4 to 47.7 MiB, the input's Value tags accounting for the rise, and
+wall times of 0.50 to 0.56 s.
+
 ## Wide rows and shared-string tables
 
 Use `--shape wide` for 256 rows of 1,024 alternating numeric and shared-string

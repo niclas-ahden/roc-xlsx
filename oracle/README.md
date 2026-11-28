@@ -27,18 +27,33 @@ files in a temporary directory.
   time token outside literals and brackets and no elapsed-time token such
   as `[h]`. The Python projection raises on a formula attribute or type
   outside the formula model, an xf index outside `cellXfs`, and rows or
-  cells out of order, instead of dropping them. The driver also checks that iterating a sheet's rows,
-  collecting them, and looking the sheet up by name agree.
-- The round-trip check verifies both `to_bytes` and `chunks`. It compares the ZIP member sets and both the compressed and
-  decompressed payload of every part, then parses the resulting workbook
-  through the Roc reader again.
+  cells out of order, instead of dropping them. The driver also checks that
+  iterating a sheet's rows, collecting them, and looking the sheet up by name
+  agree.
+- The round-trip check verifies both `to_bytes` and `chunks`. It compares the
+  ZIP member sets and both the compressed and decompressed payload of every
+  part, then parses the resulting workbook through the Roc reader again.
+- The rewrite check has the driver replace every sheet's rows with the rows
+  it read, through `sheet.with_rows`, and save. Both readers must project the
+  rewritten workbook exactly as the original. Every part but the worksheets,
+  the workbook part, its relationships, the content types and the
+  calculation chain must keep its compressed payload; each worksheet must be
+  unchanged outside its `sheetData` and dimension, and each row must keep its
+  attributes but the span hint. The dimension and the calculation chain must
+  be gone, and the workbook must ask for a full calculation on load.
+- The writer check reads the driver's `Xlsx.create` output, a sheet of text
+  and a sheet of every other kind of value, against content written
+  independently in `check.py`, including each date's calendar parts and
+  number format.
 - The LibreOffice check asks Calc to export a self-authored OpenDocument
   spreadsheet as XLSX. It checks two sheets with known sparse text, numeric
   values, booleans, formulas and cached results, then runs the Roc reader and
   both round trips on the exported workbook. Calc opens and resaves the
-  original and repacked XLSX files, and the harness compares those results.
-  The harness also checks the CSV values Calc reads from `Xlsx.create` and
-  reports the LibreOffice version.
+  original, repacked and rewritten XLSX files, and the harness compares
+  those results. Calc also reads the `Xlsx.create` output, both as CSV for
+  the text sheet and by resaving the typed sheet, compared by meaning since
+  Calc keeps 15 significant digits and turns logical constants into
+  formulas. The harness reports the LibreOffice version.
 
 The self-authored fixtures in [make_fixtures.py](make_fixtures.py) are
 regenerable with Python's standard library. They cover relationships with
@@ -47,8 +62,9 @@ escaped sheet names and cell text, explicitly typed dates, custom and
 built-in number formats with date-time and look-alike codes, serial dates in
 both date systems at their range and rounding boundaries, style IDs, sparse
 and inferred coordinates, empty rows and worksheets, formula caches, shared,
-array and data-table formulas with calculation hints, and an opaque binary
-part. The archive fixtures exercise ZIP
+array and data-table formulas with calculation hints, a calculation chain,
+column widths, merged cells, a dimension and row heights around the grid, an
+existing `calcPr`, and an opaque binary part. The archive fixtures exercise ZIP
 data descriptors and ZIP64 local headers. Generate and inspect a fixture
 with the following commands.
 

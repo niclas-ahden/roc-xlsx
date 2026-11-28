@@ -289,15 +289,17 @@ round_trip_libreoffice! = || {
 			# is left alone and nothing is written to the home directory.
 			# The filter options: comma, double quote, UTF-8, quote all text.
 			_ = Cmd.new(OsStr.from_str("soffice"))
-				.args([
-					"-env:UserInstallation=file://${directory_str}/profile",
-					"--headless",
-					"--convert-to",
-					"csv:Text - txt - csv (StarCalc):44,34,76,1",
-					"--outdir",
-					directory_str,
-					"${directory_str}/round_trip.xlsx",
-				].map(OsStr.from_str))
+				.args(
+					[
+						"-env:UserInstallation=file://${directory_str}/profile",
+						"--headless",
+						"--convert-to",
+						"csv:Text - txt - csv (StarCalc):44,34,76,1",
+						"--outdir",
+						directory_str,
+						"${directory_str}/round_trip.xlsx",
+					].map(OsStr.from_str),
+				)
 				.timeout(Duration.seconds(120))
 				.capture!() ? |err| LibreOfficeFailed(err)
 
