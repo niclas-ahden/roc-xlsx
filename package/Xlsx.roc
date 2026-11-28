@@ -134,36 +134,56 @@ Xlsx :: [].{
 		visibility : Sheet -> [Visible, Hidden, VeryHidden]
 		visibility = |sheet| sheet.entry.visibility
 
-		## Fold over explicit worksheet rows in file order. The ZIP reader
-		## inflates the selected entry once. The XML reader then handles one
-		## row at a time without retaining previous rows or building a sheet DOM.
-		## A data-bearing position containing AlternateContent can return
-		## UnsupportedWorksheetMarkup because this reader does not select branches.
-		## Strings may share the sheet's inflated buffer. Call
+		## The rows explicitly present in the worksheet, in file order. The
+		## worksheet is inflated when the first row is asked for, then its XML
+		## is read one row at a time without building a sheet DOM, so a loop
+		## that stops early, after a header say, reads no further. A failure
+		## is the last item.
+		##
+		## ```roc
+		## for result in sheet.rows() {
+		## 	row = result?
+		## 	# ...
+		## }
+		## ```
+		##
+		## A data-bearing position containing AlternateContent returns
+		## UnsupportedWorksheetMarkup because this reader does not select
+		## branches. Strings may share the sheet's inflated buffer. Call
 		## `Str.release_excess_capacity` on an individual string to keep it
-		## without retaining that buffer after the fold.
-		fold_rows : Sheet, a, (a, Row -> a) -> Try(a, ReadError)
-		fold_rows = |sheet, initial, step| {
+		## without retaining that buffer.
+		rows : Sheet -> Iter(Try(Row, ReadError))
+		rows = |sheet| {
 			workbook = sheet.workbook
-			part = read_part(workbook.archive, workbook.limits, sheet.entry.part, MaxWorksheetBytes)?
-			finished = fold_elements(
-				part,
-				workbook.limits,
-				Spreadsheet,
-				["worksheet", "sheetData", "row"],
-				WorksheetGrid,
-				{ acc: initial, previous: 0.U32 },
-				|state, element| {
-					row = read_row(part.path, workbook.strings, state.previous, element)?
-					Ok({ acc: step(state.acc, row), previous: row.number })
-				},
-			)?
-			Ok(finished.acc)
+			Iter.custom(
+				Unopened,
+				Err(Unknown),
+				|state|
+					match state {
+						Unopened =>
+							match read_part(workbook.archive, workbook.limits, sheet.entry.part, MaxWorksheetBytes) {
+								Ok(part) =>
+									match walker(part, workbook.limits, Spreadsheet, ["worksheet", "sheetData", "row"], WorksheetGrid) {
+										Ok(start) => next_row(workbook.strings, start, 0)
+										Err(error) => Ok((Err(error), Ended))
+									}
+								Err(error) => Ok((Err(error), Ended))
+							}
+						Reading({ walker: current, previous }) => next_row(workbook.strings, current, previous)
+						Ended => Err(NoMore)
+					},
+			)
 		}
 
-		## Collect the worksheet's sparse rows in file order.
+		## Collect the worksheet's rows, stopping at the first failure.
 		read_rows : Sheet -> Try(List(Row), ReadError)
-		read_rows = |sheet| sheet.fold_rows([], |rows, row| List.append(rows, row))
+		read_rows = |sheet| {
+			var $rows = []
+			for result in sheet.rows() {
+				$rows = $rows.append(result?)
+			}
+			Ok($rows)
+		}
 	}
 
 	## Open a workbook: its sheet list, date system and shared strings.
@@ -522,30 +542,71 @@ ElementData : {
 	children : List(XmlNs.Node),
 }
 
-fold_elements : Part, Xlsx.Limits, NamespaceFamily, List(Str), [WorksheetGrid, AnyContainers], a, (a, ElementData -> Try(a, Xlsx.ReadError)) -> Try(a, Xlsx.ReadError)
-fold_elements = |part, limits, family, names, containers, initial, step| {
-	# The container is the element immediately above the nodes we deliver.
-	check_worksheet = containers == WorksheetGrid
-	parent_depth = names.len() - 2
-	parent_name = names.get(parent_depth) ?? ""
+# A resumable walk over the elements at the end of `names`. The pull reader
+# and the match position are carried between elements, so a caller can stop
+# after any element without the rest of the part being read.
+Walker : {
+	reader : XmlNs.Reader,
+	part : Str,
+	family : NamespaceFamily,
+	names : List(Str),
+	check_worksheet : Bool,
+	depth : U64,
+	matched : U64,
+	saw_container : Bool,
+	worksheet_alternate : Bool,
+}
+
+walker : Part, Xlsx.Limits, NamespaceFamily, List(Str), [WorksheetGrid, AnyContainers] -> Try(Walker, Xlsx.ReadError)
+walker = |part, limits, family, names, containers| {
 	props : Xml.ReaderProps
 	props = { max_depth: limits.max_xml_depth, max_elements: limits.max_xml_elements, max_attributes: limits.max_xml_attributes }
-	wrap_xml_error = |error| XmlRead({ path: part.path, error })
-	var $reader = XmlNs.reader(part.text, props) ? wrap_xml_error
-	var $depth = 0.U64
-	var $matched = 0.U64
-	var $saw_container = Bool.False
-	var $worksheet_alternate = Bool.False
-	var $acc = initial
+	reader = XmlNs.reader(part.text, props) ? |error| XmlRead({ path: part.path, error })
+	Ok(
+		{
+			reader,
+			part: part.path,
+			family,
+			names,
+			check_worksheet: containers == WorksheetGrid,
+			depth: 0,
+			matched: 0,
+			saw_container: Bool.False,
+			worksheet_alternate: Bool.False,
+		},
+	)
+}
+
+walk_next : Walker -> Try([Found(ElementData, Walker), Finished], Xlsx.ReadError)
+walk_next = |state| {
+	path = state.part
+	names = state.names
+	check_worksheet = state.check_worksheet
+	# The container is the element immediately above the nodes we deliver.
+	parent_depth = names.len() - 2
+	parent_name = names.get(parent_depth) ?? ""
+	wrap_xml_error = |error| XmlRead({ path, error })
+	var $reader = state.reader
+	var $depth = state.depth
+	var $matched = state.matched
+	var $saw_container = state.saw_container
+	var $worksheet_alternate = state.worksheet_alternate
 	while Bool.True {
 		match $reader.next() {
 			Event(Start(start), rest) => {
-				matches = $depth == $matched and in_family(start.name, family) and names.get($matched) == Ok(start.name.local)
+				matches = $depth == $matched and in_family(start.name, state.family) and names.get($matched) == Ok(start.name.local)
 				if matches and $matched + 1 == names.len() {
 					match rest.element() {
 						Element(Element(item), next) => {
-							$acc = step($acc, item)?
-							$reader = next
+							resumed = {
+								..state,
+								reader: next,
+								depth: $depth,
+								matched: $matched,
+								saw_container: $saw_container,
+								worksheet_alternate: $worksheet_alternate,
+							}
+							return Ok(Found(item, resumed))
 						}
 						Failed(error) => return Err(wrap_xml_error(error))
 						_ => {
@@ -557,20 +618,20 @@ fold_elements = |part, limits, family, names, containers, initial, step| {
 					if matches {
 						if check_worksheet and $matched == parent_depth {
 							if $saw_container {
-								return Err(InvalidContainer({ path: part.path, name: parent_name, reason: Duplicate }))
+								return Err(InvalidContainer({ path, name: parent_name, reason: Duplicate }))
 							}
 							$saw_container = Bool.True
 						}
 						$matched = $matched + 1
 					} else if $depth == 0 {
-						return Err(UnexpectedRoot({ path: part.path, expected: names.first() ?? "" }))
+						return Err(UnexpectedRoot({ path, expected: names.first() ?? "" }))
 					} else if check_worksheet and $depth == $matched and is_alternate_content(start.name) {
 						if $matched == parent_depth {
 							# This may wrap non-grid content such as a drawing.
 							# Only require a diagnosis here when the grid is absent.
 							$worksheet_alternate = Bool.True
 						} else {
-							return Err(UnsupportedWorksheetMarkup({ path: part.path, container: SheetData }))
+							return Err(UnsupportedWorksheetMarkup({ path, container: SheetData }))
 						}
 					}
 					$depth = $depth + 1
@@ -590,16 +651,48 @@ fold_elements = |part, limits, family, names, containers, initial, step| {
 			Done => {
 				if check_worksheet and !$saw_container {
 					if $worksheet_alternate {
-						return Err(UnsupportedWorksheetMarkup({ path: part.path, container: Worksheet }))
+						return Err(UnsupportedWorksheetMarkup({ path, container: Worksheet }))
 					}
-					return Err(InvalidContainer({ path: part.path, name: parent_name, reason: Missing }))
+					return Err(InvalidContainer({ path, name: parent_name, reason: Missing }))
 				}
-				return Ok($acc)
+				return Ok(Finished)
 			}
 			Failed(error) => return Err(wrap_xml_error(error))
 		}
 	}
 }
+
+# Fold over every element a walk delivers, for parts read in one go.
+fold_elements : Part, Xlsx.Limits, NamespaceFamily, List(Str), [WorksheetGrid, AnyContainers], a, (a, ElementData -> Try(a, Xlsx.ReadError)) -> Try(a, Xlsx.ReadError)
+fold_elements = |part, limits, family, names, containers, initial, step| {
+	var $walker = walker(part, limits, family, names, containers)?
+	var $acc = initial
+	while Bool.True {
+		match walk_next($walker)? {
+			Found(item, next) => {
+				$acc = step($acc, item)?
+				$walker = next
+			}
+			Finished => return Ok($acc)
+		}
+	}
+}
+
+# The state of a row iterator. The worksheet is inflated on the first step,
+# and a failure ends the iteration after it is reported.
+RowState : [Unopened, Reading({ walker : Walker, previous : U32 }), Ended]
+
+next_row : List(Str), Walker, U32 -> Try((Try(Xlsx.Row, Xlsx.ReadError), RowState), [NoMore])
+next_row = |strings, current, previous|
+	match walk_next(current) {
+		Ok(Found(element, rest)) =>
+			match read_row(current.part, strings, previous, element) {
+				Ok(row) => Ok((Ok(row), Reading({ walker: rest, previous: row.number })))
+				Err(error) => Ok((Err(error), Ended))
+			}
+		Ok(Finished) => Err(NoMore)
+		Err(error) => Ok((Err(error), Ended))
+	}
 
 is_alternate_content : XmlNs.Name -> Bool
 is_alternate_content = |name| name.local == "AlternateContent" and name.namespace == Uri("http://schemas.openxmlformats.org/markup-compatibility/2006")
@@ -1005,6 +1098,13 @@ test_sheet_with = |body, limits| test_worksheet("<s:sheetData>${body}</s:sheetDa
 
 test_worksheet : Str, Xlsx.Limits -> Try(List(Xlsx.Row), Xlsx.ReadError)
 test_worksheet = |body, limits| {
+	workbook = test_workbook(body, limits)?
+	sheet = workbook.sheet("Data") ? |_| MissingWorkbook
+	sheet.read_rows()
+}
+
+test_workbook : Str, Xlsx.Limits -> Try(Xlsx.Workbook, Xlsx.ReadError)
+test_workbook = |body, limits| {
 	office = office_rel_ns
 	relationships = relationships_ns
 	namespace = sheet_ns
@@ -1015,12 +1115,7 @@ test_worksheet = |body, limits| {
 		{ path: "custom/_rels/book.xml.rels", content: "<Relationships xmlns='${relationships}'><Relationship Id='r2' Type='${office}/worksheet' Target='../separate/./data.xml'/></Relationships>".to_utf8() },
 		{ path: "separate/data.xml", content: "<s:worksheet xmlns:s='${namespace}'>${body}</s:worksheet>".to_utf8() },
 	]
-	workbook = Xlsx.open(Archive.create(parts), limits)?
-	when_found = workbook.sheet("Data")
-	match when_found {
-		Ok(sheet) => sheet.read_rows()
-		Err(_) => Err(MissingWorkbook)
-	}
+	Xlsx.open(Archive.create(parts), limits)
 }
 
 ## Sparse references, typed values, formula caches and rich text are read in file order.
@@ -1058,6 +1153,20 @@ expect {
 		Err(XmlRead({ path: "separate/data.xml", .. })) => Bool.True
 		_ => Bool.False
 	}
+}
+
+## Rows are read lazily: a loop that stops at the first row never reaches
+## malformed XML after it, and a failure is the last item.
+expect {
+	workbook = test_workbook("<s:sheetData><s:row r='2'/><s:row><s:c></s:row></s:sheetData>", {})?
+	sheet = workbook.sheet("Data")?
+	var $first = Err(Missing)
+	for result in sheet.rows() {
+		$first = result.map_err(|_| Failed)
+		break
+	}
+	items = List.from_iter(sheet.rows())
+	$first.map_ok(|row| row.number) == Ok(2) and items.len() == 2 and items.get(1).map_ok(Try.is_err) == Ok(Bool.True)
 }
 
 ## XML can be encoded in UTF-16 in either byte order, including supplementary scalars.

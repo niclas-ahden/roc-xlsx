@@ -24,12 +24,12 @@ main! = |args| {
 	{ filename, mode_arg, iterations_arg } = match args {
 		[a, b, c] => { filename: a, mode_arg: b, iterations_arg: c }
 		_ => {
-			Stdout.line!("Usage: bench <workbook.xlsx> <fold|collect|open> <iterations>")?
+			Stdout.line!("Usage: bench <workbook.xlsx> <iterate|collect|open> <iterations>")?
 			return Err(BadArguments)
 		}
 	}
 	mode = match OsStr.display(mode_arg) {
-		"fold" => Fold
+		"iterate" => Iterate
 		"collect" => Collect
 		"open" => Open
 		_ => return Err(BadMode)
@@ -42,7 +42,7 @@ main! = |args| {
 	bytes = Path.read_bytes!(Path.from_os_str(filename))?
 	match mode {
 		Open => bench_open!(bytes, iterations)
-		Fold => bench_scan!(bytes, iterations, Fold)
+		Iterate => bench_scan!(bytes, iterations, Iterate)
 		Collect => bench_scan!(bytes, iterations, Collect)
 	}
 }
@@ -66,7 +66,13 @@ bench_scan! = |bytes, iterations, mode| {
 
 	while $completed < iterations {
 		counts = match mode {
-			Fold => sheet.fold_rows(empty_counts, count_row)?
+			Iterate => {
+				var $sheet_counts = empty_counts
+				for result in sheet.rows() {
+					$sheet_counts = count_row($sheet_counts, result?)
+				}
+				$sheet_counts
+			}
 			Collect => sheet.read_rows()?.fold(empty_counts, count_row)
 		}
 		$counts = {

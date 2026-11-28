@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 6 ]]; then
-  echo "Usage: $0 <new-output-directory> [fold|collect|open] [rows] [iterations] [seconds] [mixed|wide|shared]" >&2
+  echo "Usage: $0 <new-output-directory> [iterate|collect|open] [rows] [iterations] [seconds] [mixed|wide|shared]" >&2
   exit 2
 fi
 
@@ -15,15 +15,15 @@ case "$(uname -s)" in
 esac
 
 example_dir=$(cd "$(dirname "$0")" && pwd)
-mode=${2:-fold}
+mode=${2:-iterate}
 rows=${3:-}
 iterations=${4:-12}
 seconds=${5:-3}
 shape=${6:-mixed}
 
 case "$mode" in
-  fold|collect|open) ;;
-  *) echo "Mode must be fold, collect, or open." >&2; exit 2 ;;
+  iterate|collect|open) ;;
+  *) echo "Mode must be iterate, collect, or open." >&2; exit 2 ;;
 esac
 
 case "$shape" in

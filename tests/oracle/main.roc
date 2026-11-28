@@ -66,7 +66,11 @@ snapshot! = |input| {
 			VeryHidden => "veryHidden"
 		}
 		Stdout.line!(str_line(["S", hex(sheet.name()), visibility]))?
-		rows = sheet.fold_rows(List.with_capacity(0), |acc, row| acc.append(row))?
+		var $rows = []
+		for result in sheet.rows() {
+			$rows = $rows.append(result?)
+		}
+		rows = $rows
 		if rows != sheet.read_rows()? {
 			return Err(RowAPIDisagreement)
 		}
