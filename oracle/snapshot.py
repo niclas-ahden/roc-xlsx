@@ -90,12 +90,15 @@ def cell_value(cell, shared, ns):
     if kind == "inlineStr":
         inline = cell.find("s:is", ns)
         return "text", rich_string(inline, ns) if inline is not None else ""
-    if value is None or value == "" and kind != "str":
+    if value is None:
+        return "blank", None
+    if kind == "str":
+        return "text", decode_text(value)
+    value = value.strip(" \t\r\n")
+    if not value:
         return "blank", None
     if kind == "s":
         return "text", shared[int(value)]
-    if kind == "str":
-        return "text", decode_text(value)
     if kind == "b":
         return "boolean", {"1": True, "true": True, "0": False, "false": False}[value]
     return {"n": "number", "e": "error", "d": "date"}[kind], value

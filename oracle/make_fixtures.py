@@ -128,6 +128,13 @@ def corpus(directory):
     <c r="C8" s="1"/>
     <c><v>2</v></c>
     <c r="J8"><f t="shared" si="0"/><v>2</v></c>
+  </row>
+  <row r=" +9 ">
+    <c r="A9" s=" 1 "><v> +.50E+1 </v></c>
+    <c r="B9" t="b"><f>TRUE()</f><v/></c>
+    <c r="C9" t="e"><v> </v></c>
+    <c r="D9" t="str"><f>&quot;&quot;</f><v/></c>
+    <c r="E9" t="s"><v> +1 </v></c>
   </row>"""),
         empty: worksheet(""),
         "custom/opaque.bin": bytes(range(256)),

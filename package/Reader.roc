@@ -481,7 +481,7 @@ read_row : Str, List(Str), U32, ElementData -> Try(Reader.Row, Reader.ReadError)
 read_row = |path, strings, previous, row| {
 	number = match attribute(row.attributes, "r") {
 		Ok(raw) => {
-			parsed = U32.from_str(raw) ? |_| InvalidRow({ path, number: raw })
+			parsed = xml_index(raw, U32.from_str) ? |_| InvalidRow({ path, number: raw })
 			if parsed == 0 or parsed > 1_048_576 {
 				return Err(InvalidRow({ path, number: raw }))
 			}
@@ -530,7 +530,7 @@ read_cell = |path, strings, row, previous, element| {
 	}
 
 	style = match attribute(element.attributes, "s") {
-		Ok(raw) => Style(U32.from_str(raw) ? |_| InvalidCell({ path, reference, reason: Style }))
+		Ok(raw) => Style(xml_index(raw, U32.from_str) ? |_| InvalidCell({ path, reference, reason: Style }))
 		Err(_) => NoStyle
 	}
 	var $formula = NoFormula
@@ -566,37 +566,68 @@ read_cell = |path, strings, row, previous, element| {
 
 cell_value : List(Str), Str, Try(Str, [Missing]), Str -> Try(Reader.Value, [Reference, Style, Value, Type, SharedStringIndex])
 cell_value = |strings, kind, raw, inline| {
-	match (kind, raw) {
-		("inlineStr", _) => Ok(Text(inline))
-		("str", Ok(value)) => Ok(Text(decode_xstring(value)))
-		("b", Ok(value)) => {
-			match value.trim() {
+	if kind == "inlineStr" {
+		return Ok(Text(inline))
+	}
+	if kind == "str" {
+		return Ok(
+			match raw {
+				Ok(value) => Text(decode_xstring(value))
+				Err(_) => Blank
+			},
+		)
+	}
+
+	# An empty cache carries no typed value. String caches above distinguish
+	# a missing element from an explicitly cached empty string.
+	value = (raw ?? "").trim()
+	if value.is_empty() and ["n", "b", "e", "d", "s"].contains(kind) {
+		return Ok(Blank)
+	}
+	match kind {
+		"b" => {
+			match value {
 				"0" | "false" => Ok(Boolean(Bool.False))
 				"1" | "true" => Ok(Boolean(Bool.True))
 				_ => Err(Value)
 			}
 		}
-		("n", Ok(value)) => {
-			number = value.trim()
-			if number.is_empty() {
-				Ok(Blank)
-			} else {
-				if F64.from_str(number).is_ok() {
-					Ok(Number(number))
-				} else {
-					Err(Value)
+		"n" => {
+			# Roc's float parser also accepts hexadecimal numbers and digit
+			# separators. Worksheet numeric values use finite decimal doubles.
+			if value.to_utf8().all(|byte| is_digit(byte) or byte == '.' or byte == '+' or byte == '-' or byte == 'e' or byte == 'E') {
+				match F64.from_str(value) {
+					Ok(number) if number.is_finite() => Ok(Number(value))
+					_ => Err(Value)
 				}
+			} else {
+				Err(Value)
 			}
 		}
-		("s", Ok(value)) => {
-			index = U64.from_str(value.trim()) ? |_| SharedStringIndex
+		"s" => {
+			index = xml_index(value, U64.from_str) ? |_| SharedStringIndex
 			content = strings.get(index) ? |_| SharedStringIndex
 			Ok(Text(content))
 		}
-		("e", Ok(value)) => Ok(Error(value.trim()))
-		("d", Ok(value)) => Ok(Date(value.trim()))
-		(_, Err(_)) if ["n", "str", "b", "e", "d", "s"].contains(kind) => Ok(Blank)
+		"e" => Ok(Error(value))
+		"d" => Ok(Date(value))
 		_ => Err(Type)
+	}
+}
+
+is_digit : U8 -> Bool
+is_digit = |byte| byte >= '0' and byte <= '9'
+
+# Spreadsheet indexes are decimal integers. Trim XML whitespace before
+# parsing, and reject Roc-specific digit separators and radix prefixes.
+xml_index : Str, (Str -> Try(a, b)) -> Try(a, [InvalidIndex])
+xml_index = |raw, convert| {
+	value = raw.trim()
+	digits = if (value.starts_with("+")) value.to_utf8().drop_first(1) else value.to_utf8()
+	if digits.is_empty() or !digits.all(is_digit) {
+		Err(InvalidIndex)
+	} else {
+		convert(value).map_err(|_| InvalidIndex)
 	}
 }
 
@@ -606,7 +637,7 @@ parse_reference = |reference| {
 	var $row = 0.U32
 	var $reading_row = Bool.False
 	for byte in reference.to_utf8() {
-		if byte >= '0' and byte <= '9' and $column > 0 {
+		if is_digit(byte) and $column > 0 {
 			$reading_row = Bool.True
 			$row = $row * 10 + (byte - '0').to_u32()
 			if $row > 1_048_576 {
@@ -836,4 +867,30 @@ expect {
 		and xml_text([0xFE, 0xFF, 0x03, 0xA9, 0xD8, 0x3D, 0xDE, 0x80]) == Ok("Ω🚀")
 		and xml_text([0xFF, 0xFE, 0x3D, 0xD8]) == Err(InvalidEncoding)
 		and xml_text([0xFE, 0xFF, 0xDE, 0x80]) == Err(InvalidEncoding)
+}
+
+## XML whitespace in row and style indexes is ignored. Decimal cell spelling is retained.
+expect {
+	rows = test_sheet("<s:row r='  +2 '><s:c r='A2' s='  0  '><s:v> +.50E+1 </s:v></s:c></s:row>")?
+	rows == [{ number: 2, cells: [{ reference: "A2", column: 1, style: Style(0), value: Number("+.50E+1"), formula: NoFormula }] }]
+}
+
+## Missing or empty non-string caches are blank. An explicit empty string cache is text.
+expect {
+	rows = test_sheet("<s:row><s:c t='b'><s:f>TRUE()</s:f><s:v/></s:c><s:c t='e'><s:v> </s:v></s:c><s:c t='d'/><s:c t='s'><s:v/></s:c><s:c t='str'><s:v/></s:c><s:c t='str'/><s:c t='b'><s:v>0</s:v></s:c></s:row>")?
+	row = rows.first()?
+	row.cells.map(|cell| cell.value) == [Blank, Blank, Blank, Blank, Text(""), Blank, Boolean(Bool.False)]
+		and (row.cells.first()?.formula == Formula({ text: "TRUE()", attributes: [] }))
+}
+
+## Spreadsheet integers and numeric cell values do not accept Roc's literal syntax or non-finite doubles.
+expect {
+	row_error = Err(InvalidRow({ path: "separate/data.xml", number: "1_000" }))
+	style_error = Err(InvalidCell({ path: "separate/data.xml", reference: "A1", reason: Style }))
+	index_error = Err(InvalidCell({ path: "separate/data.xml", reference: "A1", reason: SharedStringIndex }))
+	value_error = Err(InvalidCell({ path: "separate/data.xml", reference: "A1", reason: Value }))
+	test_sheet("<s:row r='1_000'/>") == row_error
+		and test_sheet("<s:row><s:c s='0x10'/></s:row>") == style_error
+		and test_sheet("<s:row><s:c t='s'><s:v>0_0</s:v></s:c></s:row>") == index_error
+		and ["1_000", "0x1.0p+0", "NaN", "INF", "1e999", "1e+"].all(|number| test_sheet("<s:row><s:c><s:v>${number}</s:v></s:c></s:row>") == value_error)
 }
