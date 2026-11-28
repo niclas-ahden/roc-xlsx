@@ -3,7 +3,9 @@
 The benchmark opens a workbook once and scans its first worksheet repeatedly.
 Both modes report the row count, cell count, and sum of row numbers. The fold
 mode keeps only the running totals. The collect mode materializes a complete
-worksheet in each scan and folds over it to compute the same totals.
+worksheet in each scan and folds over it to compute the same totals. The
+open mode opens the same archive bytes on every iteration and reports the
+number of workbooks and sheets without scanning worksheet rows.
 
 From the repository root, generate a workbook and build the optimized example.
 
@@ -72,3 +74,26 @@ On Apple silicon with Roc 0.1.0-RC2, five alternating runs before and after
 switching to row-at-a-time rendering gave median peak RSS of 278.9 MiB and
 42.2 MiB. Median wall time went from 0.89 s to 0.78 s. The XLSX output was
 byte-identical across both builds.
+
+## Wide rows and shared-string tables
+
+Use `--shape wide` for 256 rows of 1,024 alternating numeric and shared-string
+cells, or `--shape shared` for 250,000 unique 31-byte strings referenced once
+each in reverse order. Pass `--rows` to change the row count for any shape.
+
+```sh
+python3 examples/bench/make_fixture.py /tmp/xlsx-wide.xlsx --shape wide
+python3 examples/bench/make_fixture.py /tmp/xlsx-shared.xlsx --shape shared
+/tmp/xlsx-bench /tmp/xlsx-wide.xlsx fold 1
+/tmp/xlsx-bench /tmp/xlsx-shared.xlsx open 10
+examples/bench/profile.sh /tmp/xlsx-wide-profile fold 256 12 3 wide
+examples/bench/profile.sh /tmp/xlsx-shared-profile open 250000 16 3 shared
+```
+
+The original wide-row profile was dominated by XML tokenization and ZIP CRC
+checking. The large shared table also showed time building and discarding
+one XML subtree per string. The reader now accumulates shared strings from
+namespace-aware XML events. On Apple silicon with Roc 0.1.0-RC2, five alternating
+trials of four opens on the shared fixture gave a median of 2.291 s before
+the change and 1.119 s after it. Median peak RSS was 44.86 MiB before and
+44.81 MiB after. These timings exclude worksheet parsing.
