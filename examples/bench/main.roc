@@ -24,14 +24,16 @@ main! = |args| {
 	{ filename, mode_arg, iterations_arg } = match args {
 		[a, b, c] => { filename: a, mode_arg: b, iterations_arg: c }
 		_ => {
-			Stdout.line!("Usage: bench <workbook.xlsx> <iterate|collect|open> <iterations>")?
+			Stdout.line!("Usage: bench <workbook.xlsx> <iterate|collect|first|open|values> <iterations>")?
 			return Err(BadArguments)
 		}
 	}
 	mode = match OsStr.display(mode_arg) {
 		"iterate" => Iterate
 		"collect" => Collect
+		"first" => First
 		"open" => Open
+		"values" => Values
 		_ => return Err(BadMode)
 	}
 	iterations = U32.from_str(OsStr.display(iterations_arg)) ? |_| BadIterations
@@ -44,6 +46,8 @@ main! = |args| {
 		Open => bench_open!(bytes, iterations)
 		Iterate => bench_scan!(bytes, iterations, Iterate)
 		Collect => bench_scan!(bytes, iterations, Collect)
+		First => bench_scan!(bytes, iterations, First)
+		Values => bench_values!(bytes, iterations)
 	}
 }
 
@@ -74,6 +78,14 @@ bench_scan! = |bytes, iterations, mode| {
 				$sheet_counts
 			}
 			Collect => sheet.read_rows()?.fold(empty_counts, count_row)
+			First => {
+				var $sheet_counts = empty_counts
+				for result in sheet.rows() {
+					$sheet_counts = count_row($sheet_counts, result?)
+					break
+				}
+				$sheet_counts
+			}
 		}
 		$counts = {
 			rows: $counts.rows + counts.rows,
@@ -83,5 +95,49 @@ bench_scan! = |bytes, iterations, mode| {
 		$completed = $completed + 1
 	}
 
-	Stdout.line!("${$counts.rows.to_str()} rows, ${$counts.cells.to_str()} cells, row-number sum ${$counts.row_sum.to_str()} (${iterations.to_str()} scans)")
+	print_counts!($counts, iterations)
 }
+
+bench_values! = |bytes, iterations| {
+	workbook = Xlsx.open(bytes, {})?
+	sheet = workbook.sheets().first() ? |_| NoSheets
+	var $completed = 0.U32
+	var $counts = empty_counts
+	var $numbers = 0.U64
+	var $number_sum = 0.0.F64
+	var $dates = 0.U64
+	var $date_sum = 0.U64
+	var $time_sum = 0.U64
+	var $out_of_range = 0.U64
+	while $completed < iterations {
+		for result in sheet.rows() {
+			row = result?
+			$counts = count_row($counts, row)
+			for cell in row.cells {
+				match cell.value {
+					Number(number) => {
+						$numbers = $numbers + 1
+						$number_sum = $number_sum + number.to_f64()
+					}
+					DateTime(date) => match date.parts() {
+						Ok(parts) => {
+							$dates = $dates + 1
+							$date_sum = $date_sum + parts.year.to_u64() * 10_000 + parts.month.to_u64() * 100 + parts.day.to_u64()
+							$time_sum = $time_sum + parts.hour.to_u64() * 3_600_000 + parts.minute.to_u64() * 60_000 + parts.second.to_u64() * 1_000 + parts.millisecond.to_u64()
+						}
+						Err(OutOfRange) => {
+							$out_of_range = $out_of_range + 1
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		$completed = $completed + 1
+	}
+	print_counts!($counts, iterations)?
+	Stdout.line!("${$numbers.to_str()} numbers, numeric sum ${$number_sum.to_str()}, ${$dates.to_str()} calendar dates, date sum ${$date_sum.to_str()}, millisecond sum ${$time_sum.to_str()}, ${$out_of_range.to_str()} out of range")
+}
+
+print_counts! = |counts, iterations|
+	Stdout.line!("${counts.rows.to_str()} rows, ${counts.cells.to_str()} cells, row-number sum ${counts.row_sum.to_str()} (${iterations.to_str()} scans)")
