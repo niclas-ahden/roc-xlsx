@@ -1473,7 +1473,8 @@ cell_value = |context, is_date, kind, raw, inline| {
 			Ok(Text(content))
 		}
 		"e" => Ok(Error(cell_error(value)))
-		"d" => Ok(IsoDate(value))
+		# A date cell holds an ISO 8601 date or date and time (18.17.4).
+		"d" => if is_iso_date(value) Ok(IsoDate(value)) else Err(Value)
 		_ => Err(Type)
 	}
 }
@@ -1819,6 +1820,9 @@ expect {
 		_ => Bool.False
 	}
 }
+
+## A date cell's text is an ISO 8601 date.
+expect test_sheet("<s:row><s:c t='d'><s:v>3 Feb 2025</s:v></s:c></s:row>") == Err(InvalidCell({ part: "separate/data.xml", reference: "A1", reason: Value }))
 
 ## Error values are tags, with unfamiliar codes kept as spelled.
 expect {
