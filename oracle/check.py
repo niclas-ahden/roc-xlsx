@@ -437,6 +437,10 @@ on run argv
             set display alerts to false
             open (POSIX file (item 1 of argv))
             set wb to active workbook
+            -- A file Excel refuses leaves no workbook, or another one, active;
+            -- never save that one.
+            if wb is missing value then error "Excel did not open " & (item 1 of argv)
+            if (full name of wb) is not (item 1 of argv) then error "Excel did not open " & (item 1 of argv)
             save workbook as wb filename (item 2 of argv) file format Excel XML file format
             close wb saving no
         end tell
@@ -450,7 +454,8 @@ def excel_meaning(projection):
     significant digits; an ISO date as the serial of its instant in the
     workbook's date system, a date-time where the cell's format is one;
     formula cells only as formulas, since Excel
-    recalculates them; and no blank cells, which Excel does not keep."""
+    recalculates them; and no blank or empty-text cells, which Excel does
+    not keep."""
     sheets = []
     for sheet in projection["sheets"]:
         cells = {}
@@ -464,7 +469,8 @@ def excel_meaning(projection):
                 if cell["formula"] is not None:
                     cells[cell["reference"]] = ("formula",)
                     continue
-                if kind == "blank":
+                # Excel saves a cell of empty text as no cell at all.
+                if kind == "blank" or (kind == "text" and value == ""):
                     continue
                 if kind == "number":
                     value = float(f"{float(value):.15g}")
