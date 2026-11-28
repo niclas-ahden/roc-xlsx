@@ -2299,16 +2299,19 @@ sheet_name_problem = |name| {
 		return Err(TooLong)
 	}
 	bytes = name.to_utf8()
-	for (index, byte) in bytes.map_with_index(|byte, index| (index, byte)) {
+	var $index = 0.U64
+	while $index < bytes.len() {
+		byte = bytes.get($index) ?? 0
 		# C0 controls, DEL and ASCII punctuation are one byte; a C1 control,
 		# U+0080 to U+009F, is 0xC2 followed by 0x80 to 0x9F.
-		next = bytes.get(index + 1) ?? 0
+		next = bytes.get($index + 1) ?? 0
 		if byte < 0x20 or byte == 0x7F or [':', '\\', '/', '?', '*', '[', ']'].contains(byte) {
 			return Err(ForbiddenCharacter(Str.from_utf8_lossy([byte])))
 		}
 		if byte == 0xC2 and next >= 0x80 and next <= 0x9F {
 			return Err(ForbiddenCharacter(Str.from_utf8_lossy([byte, next])))
 		}
+		$index = $index + 1
 	}
 	if name.starts_with("'") or name.ends_with("'") {
 		return Err(EdgeApostrophe)
@@ -2675,11 +2678,11 @@ marks = |part, limits| {
 					# Elements below the root's children are recorded by their
 					# start tags only: only the root's children are replaced or
 					# removed whole, so only their ends are tracked.
-					found = if depth <= 2 recorded.append({ depth, name, attributes, start: span.start, tag_end: span.end, end: span.end }) else recorded
+					found = if (depth <= 2) recorded.append({ depth, name, attributes, start: span.start, tag_end: span.end, end: span.end }) else recorded
 					if empty {
 						{ depth, open, marks: found, declaration }
 					} else {
-						opened = if depth <= 1 Kept(found.len() - 1) else Skipped
+						opened = if (depth <= 1) Kept(found.len() - 1) else Skipped
 						{ depth: depth + 1, open: open.append(opened), marks: found, declaration }
 					}
 				}
@@ -2746,25 +2749,46 @@ edited_worksheet : Part, Xlsx.Limits, List(Xlsx.Row), [Date1900, Date1904] -> Tr
 edited_worksheet = |part, limits, rows, system| {
 	read = marks(part, limits)?
 	grid = read.marks.find_first(|mark| mark.depth == 1 and is_sheet_name(mark.name, "sheetData")) ? |_| InvalidContainer({ part: part.path, name: "sheetData", reason: Missing })
-	# The rows a reader sees, alternate content selected as it selects it.
-	attributes = fold_elements(
-		part,
-		limits,
-		Spreadsheet,
-		["worksheet", "sheetData", "row"],
-		WorksheetGrid,
-		{ previous: 0.U32, rows: Dict.empty() },
-		|state, row| {
-			number = match attribute(row.attributes, "r") {
-				Ok(raw) => xml_index(raw, U32.from_str) ?? (state.previous + 1)
-				Err(_) => state.previous + 1
+	in_grid = |mark| mark.depth == 2 and mark.start > grid.start and mark.end <= grid.end
+	alternate_rows = read.marks.any(|mark| in_grid(mark) and is_alternate_content(mark.name))
+	attributes =
+		if alternate_rows {
+			# The rows a reader sees, alternate content selected as it selects it.
+			# The rows a reader sees, alternate content selected as it selects it.
+			fold_elements(
+				part,
+				limits,
+				Spreadsheet,
+				["worksheet", "sheetData", "row"],
+				WorksheetGrid,
+				{ previous: 0.U32, rows: Dict.empty() },
+				|state, row| {
+					number = match attribute(row.attributes, "r") {
+						Ok(raw) => xml_index(raw, U32.from_str) ?? (state.previous + 1)
+						Err(_) => state.previous + 1
+					}
+					kept = row.attributes
+						.keep_if(|item| !(item.name.namespace == NoNamespace and (item.name.local == "r" or item.name.local == "spans")))
+						.map(|item| (qualified(item.name), item.value))
+					Ok({ previous: number, rows: state.rows.insert(number, kept) })
+				},
+			)?
+		} else {
+			var $state = { previous: 0.U32, rows: Dict.empty() }
+			for mark in read.marks {
+				if in_grid(mark) and is_sheet_name(mark.name, "row") {
+					number = match source_attribute(mark.attributes, "r") {
+						Ok(item) => xml_index(item.value, U32.from_str) ?? ($state.previous + 1)
+						Err(_) => $state.previous + 1
+					}
+					kept = mark.attributes
+						.keep_if(|item| !(item.name.namespace == NoNamespace and (item.name.local == "r" or item.name.local == "spans")))
+						.map(|item| (qualified(item.name), item.value))
+					$state = { previous: number, rows: $state.rows.insert(number, kept) }
+				}
 			}
-			kept = row.attributes
-				.keep_if(|item| !(item.name.namespace == NoNamespace and (item.name.local == "r" or item.name.local == "spans")))
-				.map(|item| (qualified(item.name), item.value))
-			Ok({ previous: number, rows: state.rows.insert(number, kept) })
-		},
-	)?
+			$state
+		}
 	data = sheet_data(name_prefix(grid.name), rows, system, attributes.rows)
 	dimension = read.marks
 		.keep_if(|mark| mark.depth == 1 and is_sheet_name(mark.name, "dimension"))

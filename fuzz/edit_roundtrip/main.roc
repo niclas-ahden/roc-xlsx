@@ -159,6 +159,7 @@ create_event = |error|
 				Column => "create refused a column"
 				TextTooLong => "create refused long text"
 				IsoDate => "create refused an ISO date"
+				ErrorCode => "create refused an error code"
 			}
 	}
 
@@ -174,6 +175,7 @@ edit_event = |error|
 				Style => "with_rows refused a style"
 				TextTooLong => "with_rows refused long text"
 				IsoDate => "with_rows refused an ISO date"
+				ErrorCode => "with_rows refused an error code"
 				Formula => "with_rows refused a formula"
 			}
 		Unreadable(_) => "with_rows could not read the sheet"
@@ -573,6 +575,7 @@ predict_create = |sheets| {
 						Ok({}) => {}
 						Err(TextTooLong) => return Err(UnwritableCell({ sheet: sheet.name, row: $row, column: $column, reason: TextTooLong }))
 						Err(IsoDate) => return Err(UnwritableCell({ sheet: sheet.name, row: $row, column: $column, reason: IsoDate }))
+						Err(ErrorCode) => return Err(UnwritableCell({ sheet: sheet.name, row: $row, column: $column, reason: ErrorCode }))
 					}
 				}
 			}
@@ -581,11 +584,12 @@ predict_create = |sheets| {
 	Ok({})
 }
 
-value_problem : Gen -> Try({}, [TextTooLong, IsoDate])
+value_problem : Gen -> Try({}, [TextTooLong, IsoDate, ErrorCode])
 value_problem = |gen|
 	match gen {
 		Text(text) if utf16_units(text) > max_text => Err(TextTooLong)
 		IsoDate({ valid, .. }) if !valid => Err(IsoDate)
+		Error(Other(code)) if !is_writable_code(code) => Err(ErrorCode)
 		_ => Ok({})
 	}
 
@@ -607,7 +611,7 @@ created_rows = |rows|
 ## A cell of the edited rows, with what the model knows of it: whether its
 ## style is one the workbook has, its value's problem and whether its
 ## formula's references are well-formed.
-MCell : { column : U32, value : Xlsx.Value, formula : Xlsx.Formula, style : Xlsx.Style, known_style : Bool, problem : Try({}, [TextTooLong, IsoDate]), formula_ok : Bool }
+MCell : { column : U32, value : Xlsx.Value, formula : Xlsx.Formula, style : Xlsx.Style, known_style : Bool, problem : Try({}, [TextTooLong, IsoDate, ErrorCode]), formula_ok : Bool }
 
 MRow : { number : U32, cells : List(MCell) }
 
@@ -757,6 +761,7 @@ predict_edit = |sheet, rows| {
 				Ok({}) => {}
 				Err(TextTooLong) => return Err(UnwritableCell({ sheet, row: number, column, reason: TextTooLong }))
 				Err(IsoDate) => return Err(UnwritableCell({ sheet, row: number, column, reason: IsoDate }))
+				Err(ErrorCode) => return Err(UnwritableCell({ sheet, row: number, column, reason: ErrorCode }))
 			}
 			if !cell.formula_ok {
 				return Err(UnwritableCell({ sheet, row: number, column, reason: Formula }))
@@ -891,12 +896,12 @@ pick = |r, options, fallback| {
 
 Scenario : { sheets : List(GenSheet), edit : EditPlan }
 
-## Fragments that sheet names join, valid and not. DEL and the C1 controls
-## are left out: they are control characters, which the documentation
-## forbids, but `create` refuses only those below U+0020. Add "\u(7F)" and
-## "\u(85)" here once it refuses them.
+## Fragments that sheet names join, valid and not, DEL and a C1 control
+## among them.
 name_fragments : List(Str)
 name_fragments = [
+	"\u(7F)",
+	"\u(85)",
 	"Data",
 	"data",
 	"DATA",
@@ -1040,12 +1045,28 @@ gen_bits = |reader, count| {
 	($r, $bits)
 }
 
-## Error codes. `Other` holds only codes Excel has: `create` writes any
-## string as given, so `Other("")` reads back as a blank, `Other(" #X ")`
-## as `Other("#X")`, `Other("#N/A")` as `NotAvailable` and control
-## characters as literal `_xHHHH_`.
+## Error codes, among them `Other` codes that cannot read back as written:
+## empty, padded, or spelling a code another tag names.
 error_values : List(Xlsx.CellError)
-error_values = [Null, DivZero, BadValue, BadRef, BadName, BadNum, NotAvailable, Other("#SPILL!"), Other("#CALC!"), Other("#GETTING_DATA"), Other("#FIELD!"), Other("#BLOCKED!"), Other("#CONNECT!"), Other("#BUSY!"), Other("#UNKNOWN!"), Other("#PYTHON!")]
+error_values = [Null, DivZero, BadValue, BadRef, BadName, BadNum, NotAvailable, Other("#SPILL!"), Other("#CALC!"), Other("#GETTING_DATA"), Other("#FIELD!"), Other("#BLOCKED!"), Other("#CONNECT!"), Other("#BUSY!"), Other("#UNKNOWN!"), Other("#PYTHON!"), Other("#BAD\u(7)\r"), Other(""), Other(" #X "), Other("#N/A"), Other("#DIV/0!")]
+
+## The codes the other error tags name, as Excel spells them.
+classic_codes : List(Str)
+classic_codes = ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"]
+
+is_xml_space : U8 -> Bool
+is_xml_space = |byte| byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r'
+
+## An `Other` code reads back as itself when it is non-empty, starts and
+## ends with no XML whitespace, and is not a code another tag names.
+is_writable_code : Str -> Bool
+is_writable_code = |code| {
+	bytes = code.to_utf8()
+	match (bytes.first(), bytes.last()) {
+		(Ok(first), Ok(last)) => !is_xml_space(first) and !is_xml_space(last) and !classic_codes.contains(code)
+		_ => Bool.False
+	}
+}
 
 ## Named moments: the first serials, Excel's leap day, and the last
 ## millisecond.
@@ -1278,12 +1299,9 @@ gen_range = |reader| {
 	}
 }
 
-## Formula texts. Control characters, carriage returns and literal
-## `_xHHHH_` are left out: the writer encodes them as `_xHHHH_` in `<f>`,
-## as in text, but the reader does not decode formulas, so `Formula("a\r")`
-## reads back as `Formula("a_x000D_")`. Add them once it does.
+## Formula texts, with characters the writer escapes as `_xHHHH_`.
 formula_texts : List(Str)
-formula_texts = ["1+1", "SUM(A1:B2)", "", "A1&\"<x>\"", " A1 ", "'Sheet 1'!A1", "\"]]>\"", "\"é😀\"", "A1\n+1", "\tA1"]
+formula_texts = ["1+1", "SUM(A1:B2)", "", "A1&\"<x>\"", " A1 ", "'Sheet 1'!A1", "\"]]>\"", "\"é😀\"", "A1\n+1", "\tA1", "\"a\u(1)b\"", "\"x\r\ny\"", "\"_x0041_\"", "\"_x005F_x0041_\""]
 
 gen_formula : Reader -> (Reader, GenFormula)
 gen_formula = |reader| {
@@ -1424,6 +1442,7 @@ declared_names = [
 	"column-past-the-last",
 	"long-text",
 	"malformed-iso-date",
+	"padded-error-code",
 	"edit-row-zero",
 	"edit-row-repeated",
 	"edit-column-past-the-last",
@@ -1432,6 +1451,7 @@ declared_names = [
 	"edit-long-text",
 	"edit-malformed-iso-date",
 	"edit-malformed-range",
+	"edit-classic-error-code",
 ]
 
 declared_scenario : Str -> Scenario
@@ -1456,6 +1476,7 @@ declared_scenario = |name| {
 		"column-past-the-last" => unedited([{ name: "Wide", rows: [List.repeat(Blank, max_column).append(Boolean(Bool.True))] }])
 		"long-text" => unedited([{ name: "Long", rows: [[Text(Str.repeat("a", max_text + 1))]] }])
 		"malformed-iso-date" => unedited([{ name: "Dates", rows: [[IsoDate({ text: "2025-02-03", valid: Bool.True }), malformed("2025-02-29")]] }])
+		"padded-error-code" => unedited([{ name: "Errors", rows: [[Error(Other("#SPILL!")), Error(Other(" #X "))]] }])
 		"edit-row-zero" => edited(InsertRow({ number: Exactly(0), appended: Bool.False }))
 		"edit-row-repeated" => edited(InsertRow({ number: Existing(1), appended: Bool.False }))
 		"edit-column-past-the-last" => edited(InsertCell({ row: 0, column: Exactly(16_385), value: Blank, formula: constant, style: Pool(0), appended: Bool.False }))
@@ -1464,6 +1485,7 @@ declared_scenario = |name| {
 		"edit-long-text" => edited(SetValue({ row: 0, cell: 2, value: Text(Str.repeat("😀", 16_384)) }))
 		"edit-malformed-iso-date" => edited(SetValue({ row: 0, cell: 2, value: malformed("2025-02-03T12:45.5") }))
 		"edit-malformed-range" => edited(SetFormula({ row: 1, cell: 1, formula: { formula: ArrayFormula({ text: "1", range: "A1:B0" }), valid: Bool.False } }))
+		"edit-classic-error-code" => edited(SetValue({ row: 0, cell: 2, value: Error(Other("#N/A")) }))
 		# Mutation renames declared examples; such a name is decoded as bytes.
 		_ => decode(name.to_utf8())
 	}
@@ -1612,6 +1634,7 @@ goals = [
 	"create refused a column",
 	"create refused long text",
 	"create refused an ISO date",
+	"create refused an error code",
 	"create wrote a workbook",
 	"with_rows refused a row number",
 	"with_rows refused a row order",
@@ -1620,6 +1643,7 @@ goals = [
 	"with_rows refused a style",
 	"with_rows refused long text",
 	"with_rows refused an ISO date",
+	"with_rows refused an error code",
 	"with_rows refused a formula",
 	"with_rows wrote the rows as read",
 	"with_rows wrote edited rows",
