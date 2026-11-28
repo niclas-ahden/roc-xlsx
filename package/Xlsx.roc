@@ -2577,17 +2577,29 @@ formula_nodes = |prefix, formula| {
 		SharedFormula({ group, role: Member }) => f([("t", "shared"), ("si", group.to_str())], "")
 		ArrayFormula({ text, range }) => f([("t", "array"), ("ref", range)], text)
 		DataTableFormula({ range, input }) => {
-			input_attributes = |cell, reference, deleted|
-				match cell {
-					Cell(text) => [(reference, text)]
-					Deleted(text) => [(reference, text), (deleted, "1")]
-				}
 			inputs = match input {
-				Row(cell) => [("dtr", "1")].concat(input_attributes(cell, "r1", "del1"))
-				Column(cell) => input_attributes(cell, "r1", "del1")
-				RowAndColumn(both) => [("dt2D", "1")].concat(input_attributes(both.row, "r1", "del1")).concat(input_attributes(both.column, "r2", "del2"))
+				Row(Cell(row)) => [("t", "dataTable"), ("ref", range), ("dtr", "1"), ("r1", row)]
+				Row(Deleted(row)) => [("t", "dataTable"), ("ref", range), ("dtr", "1"), ("r1", row), ("del1", "1")]
+				Column(Cell(column)) => [("t", "dataTable"), ("ref", range), ("r1", column)]
+				Column(Deleted(column)) => [("t", "dataTable"), ("ref", range), ("r1", column), ("del1", "1")]
+				RowAndColumn({ row, column }) => {
+					(first, first_deleted) = match row {
+						Cell(text) => (text, Bool.False)
+						Deleted(text) => (text, Bool.True)
+					}
+					(second, second_deleted) = match column {
+						Cell(text) => (text, Bool.False)
+						Deleted(text) => (text, Bool.True)
+					}
+					match (first_deleted, second_deleted) {
+						(Bool.False, Bool.False) => [("t", "dataTable"), ("ref", range), ("dt2D", "1"), ("r1", first), ("r2", second)]
+						(Bool.True, Bool.False) => [("t", "dataTable"), ("ref", range), ("dt2D", "1"), ("r1", first), ("r2", second), ("del1", "1")]
+						(Bool.False, Bool.True) => [("t", "dataTable"), ("ref", range), ("dt2D", "1"), ("r1", first), ("r2", second), ("del2", "1")]
+						(Bool.True, Bool.True) => [("t", "dataTable"), ("ref", range), ("dt2D", "1"), ("r1", first), ("r2", second), ("del1", "1"), ("del2", "1")]
+					}
+				}
 			}
-			f([("t", "dataTable"), ("ref", range)].concat(inputs), "")
+			f(inputs, "")
 		}
 	}
 }
