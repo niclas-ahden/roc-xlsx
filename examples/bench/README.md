@@ -1122,6 +1122,38 @@ header and filename the writer emits. A field audit found zero eligible
 records across the many-entry, mixed, opaque-payload, long-name, and
 ZIP64 fixtures. All had different general-purpose flags or timestamps.
 
+Resolving up to eight edits when opening the chunk iterator used
+12.1–12.6% less CPU on edited many-entry and ZIP64 traversal and
+6.9–8.8% less on their streamed saves. Moving the edited worksheet to
+the final member kept both results within 0.7%. The unedited 4,096-chunk
+prefix used 9.2% more CPU with this three-mode dispatch. The separate
+copy and replacement writer-call trial used 3.0–4.2% less CPU for
+edited disk saves and 9.1–9.9% more for edited traversal. Both
+experiments passed their package tests and matched saved archive bytes.
+
+Keeping the positional and name-based lookup inside the existing edited
+mode brought the unedited prefix overhead down to 2.2–2.8%. On the
+many-entry and ZIP64 workbooks, the selected implementation used about
+13% less CPU for edited traversal and 5.4–8.5% less for streamed saves.
+The worksheet-last control used 1.0–1.3% less CPU. The edited first-chunk
+workload used 3.1% more CPU. The tests compare exact chunk boundaries and
+known length for eight edits, including leading, consecutive, and
+trailing removals, and still exercise the fallback for larger edit sets.
+All 129 package tests, eight integration cases, four fuzz smoke targets,
+and 11 compatibility checks passed.
+Relative to the two-callback build from before the edited-stream
+regression, the selected implementation used 5.5% less CPU for the
+many-entry streamed save and 5.1% less for ZIP64. Both outputs matched
+byte for byte and passed independent CRC checks. The mixed edited
+control stayed within 0.7%. In a follow-up profile of 140 ZIP64 saves,
+direct samples in the stream driver fell from 334 of 1,669 to 170 of
+1,511. The saved ZIP64 bytes matched the profiled control.
+
+Storing edit positions at mutation time separately used 6.8–8.6% less
+CPU for edited traversal, including the worksheet-last control. Streamed
+saves used 2.4–4.0% less CPU. The first 4,096 unedited chunks used 4.6%
+more CPU. This trial stayed local.
+
 On top of the published ZIP source directly, the four-appends local
 header used 2.4–2.9% less CPU on full traversal, 3.9–4.2% less for the
 two partial traversals, and 2.9% less for many-entry whole repacks.
