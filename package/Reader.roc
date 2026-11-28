@@ -53,6 +53,7 @@ Reader :: [].{
 		XmlRead({ path : Str, error : XmlNs.ReadError }),
 		UnexpectedRoot({ path : Str, expected : Str }),
 		InvalidContainer({ path : Str, name : Str, reason : [Missing, Duplicate] }),
+		UnsupportedWorksheetMarkup({ path : Str, container : [Worksheet, SheetData, Row(U32), Cell(Str)] }),
 		MissingWorkbook,
 		MissingRelationship({ path : Str, id : Str }),
 		InvalidRelationship({ path : Str, id : Str }),
@@ -85,6 +86,8 @@ Reader :: [].{
 		## Fold over explicit worksheet rows in file order. The ZIP reader
 		## inflates the selected entry once. The XML reader then handles one
 		## row at a time without retaining previous rows or building a sheet DOM.
+		## A data-bearing position containing AlternateContent can return
+		## UnsupportedWorksheetMarkup because this reader does not select branches.
 		## Strings may share the sheet's inflated buffer. Call
 		## `Str.release_excess_capacity` on an individual string to keep it
 		## without retaining that buffer after the fold.
@@ -99,7 +102,7 @@ Reader :: [].{
 				workbook.limits,
 				Spreadsheet,
 				["worksheet", "sheetData", "row"],
-				OneContainer,
+				WorksheetGrid,
 				{ acc: initial, previous: 0.U32 },
 				|state, element| {
 					row = read_row(part.path, workbook.strings, state.previous, element)?
@@ -431,10 +434,10 @@ ElementData : {
 	children : List(XmlNs.Node),
 }
 
-fold_elements : Part, Reader.Limits, NamespaceFamily, List(Str), [OneContainer, AnyContainers], a, (a, ElementData -> Try(a, Reader.ReadError)) -> Try(a, Reader.ReadError)
+fold_elements : Part, Reader.Limits, NamespaceFamily, List(Str), [WorksheetGrid, AnyContainers], a, (a, ElementData -> Try(a, Reader.ReadError)) -> Try(a, Reader.ReadError)
 fold_elements = |part, limits, family, names, containers, initial, step| {
 	# The container is the element immediately above the nodes we deliver.
-	required = containers == OneContainer
+	check_worksheet = containers == WorksheetGrid
 	parent_depth = names.len() - 2
 	parent_name = names.get(parent_depth) ?? ""
 	props : Xml.ReaderProps
@@ -444,6 +447,7 @@ fold_elements = |part, limits, family, names, containers, initial, step| {
 	var $depth = 0.U64
 	var $matched = 0.U64
 	var $saw_container = Bool.False
+	var $worksheet_alternate = Bool.False
 	var $acc = initial
 	while Bool.True {
 		match $reader.next() {
@@ -463,7 +467,7 @@ fold_elements = |part, limits, family, names, containers, initial, step| {
 					}
 				} else {
 					if matches {
-						if required and $matched == parent_depth {
+						if check_worksheet and $matched == parent_depth {
 							if $saw_container {
 								return Err(InvalidContainer({ path: part.path, name: parent_name, reason: Duplicate }))
 							}
@@ -472,6 +476,14 @@ fold_elements = |part, limits, family, names, containers, initial, step| {
 						$matched = $matched + 1
 					} else if $depth == 0 {
 						return Err(UnexpectedRoot({ path: part.path, expected: names.first() ?? "" }))
+					} else if check_worksheet and $depth == $matched and is_alternate_content(start.name) {
+						if $matched == parent_depth {
+							# This may wrap non-grid content such as a drawing.
+							# Only require a diagnosis here when the grid is absent.
+							$worksheet_alternate = Bool.True
+						} else {
+							return Err(UnsupportedWorksheetMarkup({ path: part.path, container: SheetData }))
+						}
 					}
 					$depth = $depth + 1
 					$reader = rest
@@ -488,7 +500,10 @@ fold_elements = |part, limits, family, names, containers, initial, step| {
 				$reader = rest
 			}
 			Done => {
-				if required and !$saw_container {
+				if check_worksheet and !$saw_container {
+					if $worksheet_alternate {
+						return Err(UnsupportedWorksheetMarkup({ path: part.path, container: Worksheet }))
+					}
 					return Err(InvalidContainer({ path: part.path, name: parent_name, reason: Missing }))
 				}
 				return Ok($acc)
@@ -497,6 +512,9 @@ fold_elements = |part, limits, family, names, containers, initial, step| {
 		}
 	}
 }
+
+is_alternate_content : XmlNs.Name -> Bool
+is_alternate_content = |name| name.local == "AlternateContent" and name.namespace == Uri("http://schemas.openxmlformats.org/markup-compatibility/2006")
 
 read_row : Str, List(Str), U32, ElementData -> Try(Reader.Row, Reader.ReadError)
 read_row = |path, strings, previous, row| {
@@ -525,6 +543,7 @@ read_row = |path, strings, previous, row| {
 				$cells = $cells.append(cell)
 				$column = cell.column
 			}
+			Element(element) if is_alternate_content(element.name) => return Err(UnsupportedWorksheetMarkup({ path, container: Row(number) }))
 			_ => {}
 		}
 	}
@@ -577,6 +596,7 @@ read_cell = |path, strings, row, previous, element| {
 				)
 				$formula = Formula({ text: text_content(node), attributes })
 			}
+			Element(node) if is_alternate_content(node.name) => return Err(UnsupportedWorksheetMarkup({ path, container: Cell(reference) }))
 			_ => {}
 		}
 	}
@@ -1046,4 +1066,29 @@ expect {
 			Err(XmlRead({ error: LimitExceeded(_), .. })) => Bool.True
 			_ => Bool.False
 		}
+}
+
+# The arbitrary prefix confirms the namespace, not the spelling, determines
+# whether the wrapper is markup compatibility.
+alternate_with_fallback : Str -> Str
+alternate_with_fallback = |body| "<compat:AlternateContent xmlns:compat='http://schemas.openxmlformats.org/markup-compatibility/2006'><compat:Choice Requires='s'>${body}</compat:Choice><compat:Fallback>${body}</compat:Fallback></compat:AlternateContent>"
+
+## AlternateContent at worksheet data positions cannot silently drop whole rows or caches.
+expect {
+	path = "separate/data.xml"
+	grid_wrapper = alternate_with_fallback("<s:sheetData><s:row/></s:sheetData>")
+	row_wrapper = alternate_with_fallback("<s:row r='2'><s:c><s:v>1</s:v></s:c></s:row>")
+	cell_wrapper = alternate_with_fallback("<s:c r='B2'><s:v>1</s:v></s:c>")
+	cache_wrapper = alternate_with_fallback("<s:v>1</s:v>")
+	test_worksheet(grid_wrapper, {}) == Err(UnsupportedWorksheetMarkup({ path, container: Worksheet }))
+		and test_sheet("<s:row/>${row_wrapper}") == Err(UnsupportedWorksheetMarkup({ path, container: SheetData }))
+		and test_sheet("<s:row r='2'><s:c r='A2'/>${cell_wrapper}</s:row>") == Err(UnsupportedWorksheetMarkup({ path, container: Row(2) }))
+		and test_sheet("<s:row><s:c r='C1'><s:f>1</s:f>${cache_wrapper}</s:c></s:row>") == Err(UnsupportedWorksheetMarkup({ path, container: Cell("C1") }))
+}
+
+## Worksheet-level drawing variants and similarly named foreign markup remain skippable.
+expect {
+	drawing = alternate_with_fallback("<s:drawing/>")
+	foreign = "<other:AlternateContent xmlns:other='urn:other'/>"
+	test_worksheet("<s:sheetData>${foreign}</s:sheetData>${drawing}", {}) == Ok([])
 }
