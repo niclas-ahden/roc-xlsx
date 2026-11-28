@@ -56,6 +56,10 @@ import zip.Zip
 ##     ./edit check && ./edit run corpus --time=60
 test! : Input => Fuzz.Outcome
 test! = |input| {
+	if input == Declared("edit-many-merges") {
+		check_outside_rows!()
+		return Fuzz.keep
+	}
 	scenario = scenario_of(input)
 	sheets = scenario.sheets
 	check_scalars(sheets)
@@ -347,6 +351,46 @@ only_edited_parts = |before, after|
 		}
 		_ => Bool.False
 	}
+
+## A worksheet of one row followed by many merged ranges, as a workbook.
+## An edit replaces the row; the ranges are outside it.
+merged_workbook : U64 -> List(U8)
+merged_workbook = |count| {
+	sheet_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+	office_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+	package_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+	merges = List.repeat({}, count).map_with_index(|_, index| "<mergeCell ref='A${(index * 2 + 2).to_str()}:B${(index * 2 + 2).to_str()}'/>")
+	parts = [
+		{ path: "[Content_Types].xml", content: "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'/>".to_utf8() },
+		{ path: "_rels/.rels", content: "<Relationships xmlns='${package_ns}'><Relationship Id='r1' Type='${office_ns}/officeDocument' Target='xl/workbook.xml'/></Relationships>".to_utf8() },
+		{ path: "xl/workbook.xml", content: "<workbook xmlns='${sheet_ns}' xmlns:r='${office_ns}'><sheets><sheet name='Data' sheetId='1' r:id='r1'/></sheets></workbook>".to_utf8() },
+		{ path: "xl/_rels/workbook.xml.rels", content: "<Relationships xmlns='${package_ns}'><Relationship Id='r1' Type='${office_ns}/worksheet' Target='worksheets/sheet1.xml'/></Relationships>".to_utf8() },
+		{ path: "xl/worksheets/sheet1.xml", content: "<worksheet xmlns='${sheet_ns}'><sheetData><row r='1'><c r='A1'><v>1</v></c></row></sheetData><mergeCells count='${count.to_str()}'>${Str.join_with(merges, "")}</mergeCells></worksheet>".to_utf8() },
+	]
+	Zip.create(parts, None) ?? crash "merged_workbook: the part names are valid"
+}
+
+## An edit's cost grows with the worksheet, not with its square. Rewriting
+## a sheet with many elements outside its rows once copied a growing list
+## for each of them, taking minutes on a 7 MB sheet; the bytes an edit
+## requests stay within a constant times the worksheet's size.
+check_outside_rows! : () => {}
+check_outside_rows! = || {
+	count = 4_000
+	bytes = merged_workbook(count)
+	workbook = open(bytes) ?? crash "the merged workbook does not open"
+	rows = sheet_rows(workbook, "Data")
+	{ value: edited, stats } = Fuzz.measure!("with_rows", || with_rows(workbook, "Data", rows))
+	worksheet_bytes = 120 + 40 * count
+	if stats.requested_bytes > 64 * worksheet_bytes + 65_536 {
+		crash "with_rows requested ${stats.requested_bytes.to_str()} bytes for a ${worksheet_bytes.to_str()}-byte worksheet, more than its linear ceiling"
+	}
+	match edited {
+		Ok(result) => if sheet_rows(result, "Data") != rows crash "an edit of a merged sheet changed its rows" else {}
+		Err(error) => crash "an edit of a merged sheet failed: ${Str.inspect(error)}"
+	}
+	Fuzz.mark!("with_rows kept its cost linear outside the rows")
+}
 
 ## A workbook whose one cell has cell format 7, which created workbooks,
 ## with their three formats, lack.
@@ -1452,6 +1496,7 @@ declared_names = [
 	"edit-malformed-iso-date",
 	"edit-malformed-range",
 	"edit-classic-error-code",
+	"edit-many-merges",
 ]
 
 declared_scenario : Str -> Scenario
@@ -1647,4 +1692,5 @@ goals = [
 	"with_rows refused a formula",
 	"with_rows wrote the rows as read",
 	"with_rows wrote edited rows",
+	"with_rows kept its cost linear outside the rows",
 ]
