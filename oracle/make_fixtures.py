@@ -328,12 +328,19 @@ def corpus(directory):
         ),
         "xl/_rels/workbook.xml.rels": relationships([("sheet", "worksheet", "worksheets/sheet1.xml", ""), ("styles", "styles", "styles.xml", "")]),
         compatible_styles: (
-            f'{XML}<styleSheet xmlns="{SHEET}"><cellXfs count="3"><xf/>'
+            # A semicolon escaped or bracketed does not end the first section,
+            # a repeated id's last code stands, codes are ST_Xstrings, and era
+            # tokens, an Excel extension, are not date tokens.
+            f'{XML}<styleSheet xmlns="{SHEET}"><numFmts count="5">'
+            '<numFmt numFmtId="164" formatCode="0\\;yyyy"/><numFmt numFmtId="165" formatCode="0.0"/>'
+            '<numFmt numFmtId="165" formatCode="yyyy_x002D_mm"/><numFmt numFmtId="166" formatCode="ggg e"/>'
+            '<numFmt numFmtId="167" formatCode="[;]0"/></numFmts><cellXfs count="7"><xf/>'
             + alternate('<xf numFmtId="14"/><xf numFmtId="14"/>', '<xf numFmtId="2"/>')
-            + '<xf numFmtId="14"/></cellXfs></styleSheet>'
+            + '<xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="167"/></cellXfs></styleSheet>'
         ),
         compatible_sheet: worksheet(
-            '<row r="1"><c r="A1" s="1"><v>1.5</v></c><c r="B1" s="2"><v>45000</v></c></row>'
+            '<row r="1"><c r="A1" s="1"><v>1.5</v></c><c r="B1" s="2"><v>45000</v></c><c r="C1" s="3"><v>45000</v></c>'
+            '<c r="D1" s="4"><v>45000</v></c><c r="E1" s="5"><v>45000</v></c><c r="F1" s="6"><v>45000</v></c></row>'
             + alternate('<row r="2"><c r="A2"><v>9</v></c></row>', '<row r="2" ht="30" customHeight="1"><c r="A2" t="inlineStr"><is><t>fallback</t></is></c></row><row r="3"/>')
             + '<row r="4"><c r="A4"><v>4</v></c>' + alternate('<c r="B4"><v>9</v></c>', alternate('<c r="C4"><v>9</v></c>', '<c r="D4"><v>4</v></c>')) + '</row>'
             + '<row r="5"><c r="A5"><f>1+1</f>' + alternate('<v>9</v>', '<v>2</v>') + '</c><c r="B5">' + alternate('<v>9</v>', '') + '</c>'

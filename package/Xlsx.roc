@@ -568,7 +568,9 @@ is_date_builtin : U32 -> Bool
 is_date_builtin = |id| (id >= 14 and id <= 22) or (id >= 27 and id <= 36) or id == 45 or id == 47 or (id >= 50 and id <= 58)
 
 # A format code shows a date or time when the section for positive numbers
-# has a date or time token: d, m, y, h, s, AM/PM or A/P. Quoted text,
+# has a date or time token of ECMA-376 Part 1, 18.8.31: d, m, y, h, s,
+# AM/PM or A/P. The era tokens of some locales (e, g, b) are extensions of
+# Excel's, not the standard's, and are not date tokens here. Quoted text,
 # escaped characters, the character after `_` or `*`, and bracketed tokens
 # such as colours, conditions and locales are not tokens. An elapsed-time
 # bracket such as [h] or [mm] makes the section a duration instead.
@@ -2045,6 +2047,22 @@ expect {
 	dates = ["yyyy-mm-dd", "d-mmm", "h:mm AM/PM", "[$-409]mmmm d, yyyy", "[Red]hh:mm", "\\d yyyy", "mm:ss.0", "A/P h", "General;yyyy"]
 	numbers = ["General", "0.00E+00", "0.00\" days\"", "[$€-407]#,##0.00", "[h]:mm:ss", "[MM]:ss", "[hhh]:mm", "0;yyyy", "_m0*h", "0\\d\\a\\y\\s", "@"]
 	dates.all(|code| is_date_code(code) or code == "General;yyyy") and numbers.all(|code| !is_date_code(code)) and !is_date_code("General;yyyy")
+}
+
+## The first section ends at a semicolon outside quotes, escapes and brackets.
+expect {
+	dates = ["0\\;yyyy", "0_;yyyy", "0*;yyyy", "[;]yyyy", "\";\"yyyy"]
+	numbers = ["0;\\yyyy", "\"x\";yyyy", "[hhh]:mm", "[SS].0", "ggg e", "bbbb"]
+	dates.all(is_date_code) and numbers.all(|code| !is_date_code(code))
+}
+
+## An empty cellXfs leaves the default format; a repeated custom id's last code stands.
+expect {
+	formats = "<numFmt numFmtId='164' formatCode='0.0'/><numFmt numFmtId='164' formatCode='yyyy_x002D_mm'/>"
+	dated = test_styled(formats, "<xf/><xf numFmtId='164'/>", "<row><c s='1'><v>1</v></c></row>", Date1900)?
+	empty = test_styled("", "", "<row><c s='0'><v>1</v></c></row>", Date1900)?
+	dated.first()?.cells.map(|cell| cell.style.number_format()) == [Code("yyyy-mm")]
+		and empty.first()?.cells.map(|cell| cell.style.number_format()) == [Code("General")]
 }
 
 ## Serials count days from the system's epoch, with 1900-02-29 as day 60.
