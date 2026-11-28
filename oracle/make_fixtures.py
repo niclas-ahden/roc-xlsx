@@ -183,7 +183,7 @@ def corpus(directory):
     colon_book = "books/book:2026.xml"
     colon_sheet = "xl/worksheets/sheet:1.xml"
     opc_targets = {
-        "[Content_Types].xml": content_types(colon_book, [colon_sheet]),
+        "[content_types].XML": content_types(colon_book, [colon_sheet]),
         "_rels/.rels": relationships([("root", "officeDocument", "Books/Book:2026.xml", "")], STRICT_OFFICE),
         colon_book: strict[strict_book],
         "books/_rels/book:2026.xml.rels": relationships(
