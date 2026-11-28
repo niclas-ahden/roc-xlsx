@@ -601,6 +601,14 @@ cmp /tmp/xlsx-many-parts-output.xlsx /tmp/xlsx-many-parts-streamed.xlsx
 the first chunk of each pass. `save-chunks` writes one archive to disk
 through a buffered file writer.
 
+To measure a partial traversal that stops after 4,096 chunks, use the
+same fixture and build the prefix benchmark with the release flags.
+
+```sh
+roc build --opt=speed --output=/tmp/xlsx-repack-prefix examples/bench/repack_prefix.roc
+/usr/bin/time -l /tmp/xlsx-repack-prefix /tmp/xlsx-many-parts.xlsx 20 4096
+```
+
 With published roc-zip 0.3.0-rc5, editing and saving the 32,774-entry fixture
 with `xlsx-edit-bench` took 2.161 s median CPU across five paired trials.
 The original sample showed 1,349 of 1,518 main-thread samples in `memcpy`
@@ -1019,12 +1027,29 @@ the two largest routines, at 453 and 277 direct samples.
 Moving the existing bulk central-directory estimate into the compact
 cursor, at a dense first quarter, saved 3.0% CPU on full many-entry
 traversal. The holdouts that stopped just after the reservation or after
-12,000 chunks used 5.8% and 5.2% more CPU, respectively. Long-name and
-ZIP64 traversal stayed within 0.7%, and saving the long-name workbook to
-disk used 4.6% more CPU. All 685 tests passed, including chunk parity after
-an early removal. Every timed stream matched the control bytes and passed
-CRC checks. The cursor continues to grow its directory as chunks are
+12,000 chunks used 5.8% and 5.2% more CPU, respectively. The matched
+release-build rerun put long-name and ZIP64 traversal and the long-name
+streamed save within 1%. All 685 tests passed, including chunk parity
+after an early removal. Every timed stream matched the control bytes
+and passed CRC checks. The cursor grows its directory as chunks are
 consumed.
+
+A separate ZIP iterator captured the immutable directory once and kept
+only the writer and entry position in the iteration state. With six
+matched runs, full traversal used 44.8–49.4% more CPU for many entries,
+long names, and ZIP64. Partial reads through 4,096 or more chunks used
+about 40% more CPU on the many-entry fixture. All 195 ZIP tests passed.
+The serialized bytes and CRC checks matched. The smaller state stayed
+local.
+
+Packing the fixed local ZIP header into four little-endian appends
+used 5.1% less CPU on many-entry whole repacks in six matched release
+runs. Traversal used 3.5% less CPU on the many-entry fixture, 3.3% less
+on long names, and 1.8% less on ZIP64. The streamed disk saves changed
+by at most 1.3%. All 685 tests passed, including exact classic and ZIP64
+local headers with nonzero metadata, and timed archives matched byte
+for byte and passed CRC checks. This encoding change uses a local ZIP
+override.
 
 With the published ZIP dependency, unedited whole saves now write entries
 in a direct loop. Paired CPU fell by 4.1% for the 4,102-entry fixture,
@@ -1034,6 +1059,19 @@ archives matched byte for byte and passed independent ZIP CRC checks.
 The workbook and LibreOffice round trips passed. A follow-up sample still
 showed ZIP path hashing and per-entry header construction under the direct
 loop.
+
+Unedited streaming now selects its copy iterator once. With the
+published ZIP dependency, six paired release-build runs used 87.9% less
+CPU for the first 4,096 chunks and 96.1% less for the first 12,000.
+Writing the entire streamed archive to disk took 8.2% less CPU for
+many entries, 7.6% less for long names, and 10.0% less for ZIP64.
+Full traversal without writing used 3.2–4.5% more CPU on those three
+fixtures. All 128 tests passed, each saved archive matched byte for byte,
+and independent CRC checks and LibreOffice round trips passed. In two-second
+release-build samples of the 4,096-chunk prefix, direct copy samples fell
+from 1,361 of 1,518 to 179 of 1,517. Before the change, 1,354 of the copy
+samples came from one list reallocation stack. Both binaries reported
+214,293 bytes per prefix.
 
 Against its matched compact-and-bulk baseline, a 32-bit ordinal table
 kept ordinary open CPU within 2%. At 98,304 entries it used 2.7% less CPU
