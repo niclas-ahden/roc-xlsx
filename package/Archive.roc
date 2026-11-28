@@ -159,7 +159,14 @@ Archive :: {
 	to_bytes = |source| {
 		var $out = List.with_capacity(source.bytes.len())
 		if source.replaced.is_empty() and source.removed.is_empty() {
-			return Iter.fold(Archive.chunks(source), $out, List.concat)
+			var $writer = Zip.writer({})
+			for entry in source.entries {
+				copied = Zip.compressed(source.bytes, entry) ?? crash "roc-xlsx bug: Archive.open checked the entry's compressed data"
+				added = Zip.add($writer, Copied(copied)) ?? crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to write one"
+				$writer = added.writer
+				$out = $out.concat(added.chunk)
+			}
+			return $out.concat(Zip.finish($writer))
 		}
 		# Most edits change only the sheet and workbook. Resolve a few
 		# changes once, then only compare the next original ZIP position.

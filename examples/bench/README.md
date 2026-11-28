@@ -982,6 +982,12 @@ Against the raw whole-save build, it used 38.8% more CPU in many-entry
 chunk traversal and 117.4% more CPU in whole repack. It stays separate
 from the selected raw whole-save path.
 
+With the published ZIP dependency, unedited whole saves now write entries
+in a direct loop. Paired CPU fell by 4.1% for the 4,102-entry fixture,
+3.2% for 32,774 entries, 4.9% for long names, and 4.0% for ZIP64. The
+mixed control used 1.0% more CPU. All 128 tests passed and all saved
+archives matched byte for byte and passed independent ZIP CRC checks.
+
 Against its matched compact-and-bulk baseline, a 32-bit ordinal table
 kept ordinary open CPU within 2%. At 98,304 entries it used 2.7% less CPU
 and 3.0 MiB less peak RSS. At 131,072 entries CPU was flat and peak RSS
