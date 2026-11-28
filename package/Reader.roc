@@ -84,6 +84,9 @@ Reader :: [].{
 		## Fold over explicit worksheet rows in file order. The ZIP reader
 		## inflates the selected entry once. The XML reader then handles one
 		## row at a time without retaining previous rows or building a sheet DOM.
+		## Strings may share the sheet's inflated buffer. Call
+		## `Str.release_excess_capacity` on an individual string to keep it
+		## without retaining that buffer after the fold.
 		fold_rows : Workbook, Sheet, a, (a, Row -> a) -> Try(a, ReadError)
 		fold_rows = |workbook, sheet, initial, step| {
 			if !workbook.worksheets.any(|known| known.path == sheet.path) {
@@ -221,8 +224,56 @@ read_part : Archive, Dict(Str, Zip.Entry), Str, U64 -> Try(Part, Reader.ReadErro
 read_part = |source, entries, requested, max_bytes| {
 	entry = entries.get(ascii_lowercase(requested)) ? |_| MissingPart(requested)
 	content = Archive.extract(source, entry, max_bytes) ? Archive
-	text = Str.from_utf8(content) ? |_| InvalidXmlEncoding(entry.path)
+	text = xml_text(content) ? |_| InvalidXmlEncoding(entry.path)
 	Ok({ path: entry.path, text })
+}
+
+# OPC XML can be UTF-8 or UTF-16. The latter announces byte order with its
+# BOM; transcode only in that case, leaving the usual UTF-8 input in place.
+xml_text : List(U8) -> Try(Str, [InvalidEncoding])
+xml_text = |bytes| {
+	match (bytes.get(0), bytes.get(1)) {
+		(Ok(0xFF), Ok(0xFE)) => decode_utf16(bytes, LittleEndian)
+		(Ok(0xFE), Ok(0xFF)) => decode_utf16(bytes, BigEndian)
+		_ => Str.from_utf8(bytes).map_err(|_| InvalidEncoding)
+	}
+}
+
+decode_utf16 : List(U8), [LittleEndian, BigEndian] -> Try(Str, [InvalidEncoding])
+decode_utf16 = |bytes, endian| {
+	if bytes.len() % 2 == 1 {
+		return Err(InvalidEncoding)
+	}
+	unit_at = |index| {
+		first = (bytes.get(index) ?? 0).to_u32()
+		second = (bytes.get(index + 1) ?? 0).to_u32()
+		match endian {
+			LittleEndian => second * 256 + first
+			BigEndian => first * 256 + second
+		}
+	}
+	var $out = List.with_capacity(bytes.len())
+	var $index = 2.U64
+	while $index < bytes.len() {
+		unit = unit_at($index)
+		$index = $index + 2
+		if is_high_surrogate(unit) {
+			if $index == bytes.len() {
+				return Err(InvalidEncoding)
+			}
+			low = unit_at($index)
+			if !is_low_surrogate(low) {
+				return Err(InvalidEncoding)
+			}
+			$out = append_code($out, surrogate_scalar(unit, low))
+			$index = $index + 2
+		} else if is_low_surrogate(unit) {
+			return Err(InvalidEncoding)
+		} else {
+			$out = append_code($out, unit)
+		}
+	}
+	Ok(Str.from_utf8_lossy($out))
 }
 
 archive_error : Archive.OpenError -> Reader.ReadError
@@ -619,11 +670,10 @@ decode_xstring = |text| {
 	var $index = 0.U64
 	while $index < input.len() {
 		match escaped_code(input, $index) {
-			Ok(high) if high >= 0xD800 and high <= 0xDBFF => {
+			Ok(high) if is_high_surrogate(high) => {
 				match escaped_code(input, $index + 7) {
-					Ok(low) if low >= 0xDC00 and low <= 0xDFFF => {
-						code = 0x10000 + (high - 0xD800) * 1024 + (low - 0xDC00)
-						$output = append_code($output, code)
+					Ok(low) if is_low_surrogate(low) => {
+						$output = append_code($output, surrogate_scalar(high, low))
 						$index = $index + 14
 					}
 					_ => {
@@ -632,7 +682,7 @@ decode_xstring = |text| {
 					}
 				}
 			}
-			Ok(code) if code < 0xD800 or code > 0xDFFF => {
+			Ok(code) if !is_low_surrogate(code) => {
 				$output = append_code($output, code)
 				$index = $index + 7
 			}
@@ -668,6 +718,15 @@ hex_value = |byte|
 	} else {
 		Err(NoEscape)
 	}
+
+is_high_surrogate : U32 -> Bool
+is_high_surrogate = |unit| unit >= 0xD800 and unit <= 0xDBFF
+
+is_low_surrogate : U32 -> Bool
+is_low_surrogate = |unit| unit >= 0xDC00 and unit <= 0xDFFF
+
+surrogate_scalar : U32, U32 -> U32
+surrogate_scalar = |high, low| 0x10000 + (high - 0xD800) * 1024 + (low - 0xDC00)
 
 append_code : List(U8), U32 -> List(U8)
 append_code = |bytes, cp| {
@@ -739,4 +798,12 @@ expect {
 		Err(XmlRead({ path: "separate/data.xml", .. })) => Bool.True
 		_ => Bool.False
 	}
+}
+
+## XML can be encoded in UTF-16 in either byte order, including supplementary scalars.
+expect {
+	xml_text([0xFF, 0xFE, 0xA9, 0x03, 0x3D, 0xD8, 0x80, 0xDE]) == Ok("Ω🚀")
+		and xml_text([0xFE, 0xFF, 0x03, 0xA9, 0xD8, 0x3D, 0xDE, 0x80]) == Ok("Ω🚀")
+		and xml_text([0xFF, 0xFE, 0x3D, 0xD8]) == Err(InvalidEncoding)
+		and xml_text([0xFE, 0xFF, 0xDE, 0x80]) == Err(InvalidEncoding)
 }
