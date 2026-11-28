@@ -88,31 +88,40 @@ def roc_snapshot(driver, workbook):
                 cells = []
                 rows.append({"number": int(number), "cells": cells})
                 cell = None
-            case ["C", reference, column, style, kind, value, formula_kind, formula_text] if cells is not None:
+            case ["C", reference, column, style, kind, value] if cells is not None:
                 value = utf8(value)
                 if kind == "blank":
                     value = None
                 elif kind == "boolean":
                     value = {"true": True, "false": False}[value]
-                formula = None
-                if formula_kind == "formula":
-                    formula = {"text": utf8(formula_text), "attributes": {}}
-                elif formula_kind != "none":
-                    raise ValueError(f"{workbook}: unknown formula kind {formula_kind!r}")
                 cell = {
-                    "reference": utf8(reference), "column": int(column), "style": int(style) if style else None,
-                    "kind": kind, "value": value, "formula": formula,
+                    "reference": utf8(reference), "column": int(column), "style": int(style),
+                    "kind": kind, "value": value, "formula": None,
                 }
                 cells.append(cell)
-            case ["F", name, value] if cell is not None and cell["formula"] is not None:
-                attrs = cell["formula"]["attributes"]
-                decoded_name = utf8(name)
-                if decoded_name in attrs:
-                    raise ValueError(f"{workbook}: duplicate formula attribute {decoded_name!r}")
-                attrs[decoded_name] = utf8(value)
+            case ["F", *fields] if cell is not None and cell["formula"] is None:
+                cell["formula"] = roc_formula(workbook, fields)
             case _:
                 raise ValueError(f"{workbook}: malformed or misplaced snapshot record {line!r}")
     return {"version": VERSION, "date_system": date_header[2:], "sheets": sheets}
+
+
+def roc_formula(workbook, fields):
+    match fields:
+        case ["formula", text]:
+            return {"kind": "formula", "text": utf8(text)}
+        case ["shared", group, text, cells]:
+            return {"kind": "shared", "group": int(group), "text": utf8(text), "range": utf8(cells)}
+        case ["shared", group]:
+            return {"kind": "shared", "group": int(group)}
+        case ["array", text, cells]:
+            return {"kind": "array", "text": utf8(text), "range": utf8(cells)}
+        case ["dataTable", cells, *inputs] if inputs and len(inputs) % 2 == 0:
+            named = dict(zip(inputs[::2], map(utf8, inputs[1::2])))
+            if set(named) not in ({"row"}, {"column"}, {"row", "column"}):
+                raise ValueError(f"{workbook}: malformed data table inputs {inputs!r}")
+            return {"kind": "dataTable", "range": utf8(cells), "input": named}
+    raise ValueError(f"{workbook}: malformed formula record {fields!r}")
 
 
 def compressed(file, entry):
@@ -190,7 +199,7 @@ def calc_data(path):
                     continue
                 if kind == "number":
                     value = float(value)
-                formula_text = formula["text"] if formula is not None else None
+                formula_text = formula.get("text") if formula is not None else None
                 cells[cell["reference"]] = (kind, value, formula_text)
         sheets.append((sheet["name"], cells))
     return sheets

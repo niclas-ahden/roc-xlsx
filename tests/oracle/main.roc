@@ -81,48 +81,59 @@ snapshot! = |input| {
 		for row in rows {
 			Stdout.line!(str_line(["R", row.number.to_str()]))?
 			for cell in row.cells {
-				cell_line!(cell)?
+				cell_line!(row.number, cell)?
 			}
 		}
 	}
 	Ok({})
 }
 
-cell_line! : Xlsx.Cell => Try({}, _)
-cell_line! = |cell| {
+cell_line! : U32, Xlsx.Cell => Try({}, _)
+cell_line! = |row, cell| {
 	{ kind, value } = match cell.value {
 		Blank => { kind: "blank", value: "" }
 		Text(text) => { kind: "text", value: text }
-		Number(text) => { kind: "number", value: text }
+		Number(number) => { kind: "number", value: number.to_str() }
 		Boolean(boolean) => { kind: "boolean", value: if (boolean) "true" else "false" }
-		Error(text) => { kind: "error", value: text }
-		Date(text) => { kind: "date", value: text }
+		Error(error) => { kind: "error", value: error_code(error) }
+		IsoDate(text) => { kind: "date", value: text }
 	}
-	style = match cell.style {
-		NoStyle => ""
-		Style(index) => index.to_str()
+	reference = Xlsx.cell_reference({ row, column: cell.column })
+	Stdout.line!(str_line(["C", hex(reference), cell.column.to_str(), cell.style.xf_index().to_str(), kind, hex(value)]))?
+	formula = match cell.formula {
+		Constant => []
+		Formula(text) => ["formula", hex(text)]
+		SharedFormula({ group, role: Source({ text, range }) }) => ["shared", group.to_str(), hex(text), hex(range)]
+		SharedFormula({ group, role: Member }) => ["shared", group.to_str()]
+		ArrayFormula({ text, range }) => ["array", hex(text), hex(range)]
+		DataTableFormula({ range, input }) => {
+			inputs = match input {
+				Row(cell_name) => ["row", hex(cell_name)]
+				Column(cell_name) => ["column", hex(cell_name)]
+				RowAndColumn(both) => ["row", hex(both.row), "column", hex(both.column)]
+			}
+			["dataTable", hex(range)].concat(inputs)
+		}
 	}
-	{ formula_kind, formula_text, attributes } = match cell.formula {
-		NoFormula => { formula_kind: "none", formula_text: "", attributes: [] }
-		Formula(formula) => { formula_kind: "formula", formula_text: formula.text, attributes: formula.attributes }
+	if formula.is_empty() {
+		Ok({})
+	} else {
+		Stdout.line!(str_line(formula.prepend("F")))
 	}
-	Stdout.line!(
-		str_line([
-			"C",
-			hex(cell.reference),
-			cell.column.to_str(),
-			style,
-			kind,
-			hex(value),
-			formula_kind,
-			hex(formula_text),
-		]),
-	)?
-	for attribute in attributes {
-		Stdout.line!(str_line(["F", hex(attribute.name), hex(attribute.value)]))?
-	}
-	Ok({})
 }
+
+error_code : Xlsx.CellError -> Str
+error_code = |error|
+	match error {
+		Null => "#NULL!"
+		DivZero => "#DIV/0!"
+		BadValue => "#VALUE!"
+		BadRef => "#REF!"
+		BadName => "#NAME?"
+		BadNum => "#NUM!"
+		NotAvailable => "#N/A"
+		Other(code) => code
+	}
 
 str_line : List(Str) -> Str
 str_line = |fields| Str.join_with(fields, "\t")

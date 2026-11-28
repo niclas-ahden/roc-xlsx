@@ -1,8 +1,9 @@
 """Produce the roc-xlsx-snapshot/2 projection with Python ZIP and ElementTree.
 
 The projection includes worksheets in workbook order, sparse rows and cells,
-typed values including cached results, and formula text and attributes. Numeric
-and date values keep their OOXML spelling. Formula attributes are sorted by name.
+typed values including cached results, and typed formulas. Numeric and date
+values keep their OOXML spelling. A formula attribute or type outside the
+formula model is an error rather than an omission.
 Run python3 oracle/snapshot.py WORKBOOK to print the projection as JSON.
 """
 
@@ -21,6 +22,9 @@ ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstu
 RELATIONSHIP = f"{{{PACKAGE}}}Relationship"
 ESCAPE = re.compile(r"_x([0-9a-fA-F]{4})_")
 CELL_REFERENCE = re.compile(r"([A-Z]+)([1-9][0-9]*)")
+# Calculation hints and the deleted-input flags of data tables are outside
+# the formula model, so they are accepted and not projected.
+FORMULA_ATTRIBUTES = {"t", "ref", "si", "r1", "r2", "dt2D", "dtr", "del1", "del2", "ca", "aca", "bx"}
 
 
 def resolve(source, target):
@@ -105,6 +109,35 @@ def cell_value(cell, shared, ns):
     return {"n": "number", "e": "error", "d": "date"}[kind], value
 
 
+def formula(f):
+    if f is None:
+        return None
+    if unknown := set(f.attrib) - FORMULA_ATTRIBUTES:
+        raise ValueError(f"formula attributes outside the model: {sorted(unknown)}")
+    text = f.text or ""
+    attribute = lambda name: f.attrib[name].strip(" \t\r\n")
+    flag = lambda name: f.get(name, "0").strip(" \t\r\n") in ("1", "true")
+    match f.get("t", "normal").strip(" \t\r\n"):
+        case "normal":
+            return {"kind": "formula", "text": text}
+        case "shared":
+            group = int(attribute("si"))
+            if "ref" in f.attrib:
+                return {"kind": "shared", "group": group, "text": text, "range": attribute("ref")}
+            return {"kind": "shared", "group": group}
+        case "array":
+            return {"kind": "array", "text": text, "range": attribute("ref")}
+        case "dataTable":
+            first = attribute("r1")
+            if flag("dt2D"):
+                inputs = {"row": first, "column": attribute("r2")}
+            else:
+                inputs = {"row" if flag("dtr") else "column": first}
+            return {"kind": "dataTable", "range": attribute("ref"), "input": inputs}
+        case other:
+            raise ValueError(f"formula type outside the model: {other!r}")
+
+
 def rows(worksheet, shared, ns):
     row_number = 0
     for row in worksheet.findall("s:sheetData/s:row", ns):
@@ -119,12 +152,9 @@ def rows(worksheet, shared, ns):
             else:
                 column = column_number(reference)
             kind, value = cell_value(cell, shared, ns)
-            style = cell.get("s")
-            f = cell.find("s:f", ns)
-            formula = None if f is None else {"text": f.text or "", "attributes": dict(sorted(f.attrib.items()))}
             cells.append({
-                "reference": reference, "column": column, "style": int(style) if style is not None else None,
-                "kind": kind, "value": value, "formula": formula,
+                "reference": reference, "column": column, "style": int(cell.get("s", "0")),
+                "kind": kind, "value": value, "formula": formula(cell.find("s:f", ns)),
             })
         yield {"number": row_number, "cells": cells}
 

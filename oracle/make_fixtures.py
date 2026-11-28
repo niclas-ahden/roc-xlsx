@@ -135,9 +135,13 @@ def corpus(directory):
     <c r="E7" t="d"><v>2025-02-03T12:45:00</v></c>
     <c r="F7"><f>SUM(3,4)</f><v>7</v></c>
     <c r="G7" t="str"><f>&quot;abc&quot;</f><v>abc</v></c>
-    <c r="H7"><f>NOW()</f><v/></c>
+    <c r="H7"><f ca="1">NOW()</f><v/></c>
     <c r="I7" s="1"><v>1234</v></c>
     <c r="J7"><f t="shared" ref="J7:J8" si="0">B7+2</f><v>3</v></c>
+    <c r="K7"><f t="array" ref=" K7:K8 ">A7:A8*2</f><v>-12500</v></c>
+    <c r="L7"><f t="dataTable" ref="L7:L8" dt2D="0" dtr="1" r1="A1"/><v>1</v></c>
+    <c r="M7"><f t="dataTable" ref="M7:N8" dt2D="true" r1="A1" r2="B1" aca="0"/><v>4</v></c>
+    <c r="O7"><f t="dataTable" ref="O7:O8" r1="C1" del1="1"/></c>
     <c r="AA7" t="s"><v>1</v></c>
     <c r="XFD7"/>
   </row>

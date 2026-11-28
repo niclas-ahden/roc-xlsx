@@ -12,24 +12,75 @@ Xlsx :: [].{
 	## A row explicitly present in the worksheet. Its number is one-based.
 	Row : { number : U32, cells : List(Cell) }
 
-	## A cell explicitly present in a row. Its column is one-based.
-	Cell : {
-		reference : Str,
-		column : U32,
-		style : [NoStyle, Style(U32)],
-		value : Value,
-		formula : [NoFormula, Formula(FormulaData)],
+	## A cell explicitly present in a row. Its column is one-based; see
+	## [Xlsx.cell_reference] for its A1 name.
+	Cell : { column : U32, value : Value, formula : Formula, style : Style }
+
+	## A cell's value. A formula cell's value is its stored result, when the
+	## file has one. A date stored as an Excel serial, which is how Excel
+	## stores dates, is a number; only a cell typed as a date holds an ISO
+	## 8601 string.
+	Value : [Blank, Text(Str), Number(Number), Boolean(Bool), Error(CellError), IsoDate(Str)]
+
+	## A number as the file spells it, read once when the cell is. Excel
+	## stores every number as a double, so [Number.to_f64] is always exact;
+	## [Number.to_dec] gives the decimal the spelling denotes, so `0.1` is
+	## exactly one tenth.
+	Number :: Str.{
+
+		## The double the cell holds.
+		to_f64 : Number -> F64
+		to_f64 = |Number.(text)| F64.from_str(text) ?? 0
+
+		## The decimal the spelling denotes. Fails when that is beyond
+		## [Dec]'s range or has more than 18 decimal places, as tiny doubles
+		## spelled out do.
+		to_dec : Number -> Try(Dec, [Unrepresentable])
+		to_dec = |Number.(text)| Dec.from_str(text).map_err(|_| Unrepresentable)
+
+		## The number as the file spells it, with surrounding XML whitespace
+		## removed: `1`, `0.1`, `-6.25E+3`.
+		to_str : Number -> Str
+		to_str = |Number.(text)| text
+
+		## Numbers are equal when they denote the same double, however
+		## spelled.
+		is_eq : Number, Number -> Bool
+		is_eq = |a, b| a.to_f64() == b.to_f64()
 	}
 
-	## A number keeps its original decimal spelling. A date stored as an
-	## Excel serial remains a number with its style. Date denotes an explicit
-	## ISO date cell. Formula results are the stored caches, when present.
-	Value : [Blank, Text(Str), Number(Str), Boolean(Bool), Error(Str), Date(Str)]
+	## An error value Excel shows in a cell. `Other` holds error codes
+	## outside the classic set, such as `#SPILL!`, as spelled.
+	CellError : [Null, DivZero, BadValue, BadRef, BadName, BadNum, NotAvailable, Other(Str)]
 
-	## A stored formula, including the attributes of shared and array formulas.
-	## A dependent shared formula can have empty text and an attribute
-	## identifying its group.
-	FormulaData : { text : Str, attributes : List({ name : Str, value : Str }) }
+	## What a cell stores to compute its value.
+	##
+	## - A shared formula is written once, in its group's `Source` cell with
+	##   the range the group covers; every other cell of the group is a
+	##   `Member` that Excel computes by shifting the source's references.
+	## - An array formula's text is in the top-left cell of its range.
+	## - A data table's cells take their inputs from one or two cells.
+	##
+	## Calculation hints such as `ca` are not reported.
+	Formula : [
+		Constant,
+		Formula(Str),
+		SharedFormula({ group : U32, role : [Source({ text : Str, range : Str }), Member] }),
+		ArrayFormula({ text : Str, range : Str }),
+		DataTableFormula({ range : Str, input : [Row(Str), Column(Str), RowAndColumn({ row : Str, column : Str })] }),
+	]
+
+	## A cell's formatting, as an index into the workbook's cell formats.
+	## Cells without one use the first format, index 0.
+	Style :: U32.{
+
+		## The index of the cell's format in the stylesheet's `cellXfs`.
+		xf_index : Style -> U32
+		xf_index = |Style.(index)| index
+
+		is_eq : Style, Style -> Bool
+		is_eq = |Style.(a), Style.(b)| a == b
+	}
 
 	## Limits checked when indexing or inflating workbook parts and reading XML.
 	Limits := {
@@ -61,7 +112,7 @@ Xlsx :: [].{
 		DuplicateRelationshipType({ path : Str, kind : Str }),
 		InvalidSheet({ path : Str, name : Str }),
 		InvalidRow({ path : Str, number : Str }),
-		InvalidCell({ path : Str, reference : Str, reason : [Reference, Style, Value, Type, SharedStringIndex] }),
+		InvalidCell({ path : Str, reference : Str, reason : [Reference, Style, Value, Type, SharedStringIndex, Formula] }),
 	]
 
 	## The limit in [Limits] that a part or the package exceeded.
@@ -242,6 +293,10 @@ Xlsx :: [].{
 		}
 		Ok({ archive: source, worksheets, strings, limits, date_system })
 	}
+
+	## The A1 name of a one-based row and column: row 7 of column 2 is `B7`.
+	cell_reference : { row : U32, column : U32 } -> Str
+	cell_reference = |coordinate| Coordinate.reference(coordinate)
 
 	## Create an XLSX file from headers and data rows.
 	##
@@ -744,17 +799,17 @@ read_cell = |path, strings, row, previous, element| {
 		Err(_) => {
 			next = previous + 1
 			if next > Coordinate.max_column {
-				return Err(InvalidCell({ path, reference: "", reason: Reference }))
+				return Err(InvalidCell({ path, reference: Coordinate.reference({ row, column: next }), reason: Reference }))
 			}
 			{ reference: Coordinate.reference({ row, column: next }), column: next }
 		}
 	}
 
 	style = match attribute(element.attributes, "s") {
-		Ok(raw) => Style(xml_index(raw, U32.from_str) ? |_| InvalidCell({ path, reference, reason: Style }))
-		Err(_) => NoStyle
+		Ok(raw) => xml_index(raw, U32.from_str) ? |_| InvalidCell({ path, reference, reason: Style })
+		Err(_) => 0
 	}
-	var $formula = NoFormula
+	var $formula = Constant
 	var $raw = Err(Missing)
 	var $inline = ""
 	for child in element.children {
@@ -766,16 +821,7 @@ read_cell = |path, strings, row, previous, element| {
 				$inline = rich_text(node)
 			}
 			Element(node) if is_sheet_name(node.name, "f") => {
-				attributes = node.attributes.map(
-					|item| {
-						name = match item.name.prefix {
-							Prefix(prefix) => "${prefix}:${item.name.local}"
-							Unprefixed => item.name.local
-						}
-						{ name, value: item.value }
-					},
-				)
-				$formula = Formula({ text: text_content(node), attributes })
+				$formula = read_formula(node) ? |_| InvalidCell({ path, reference, reason: Formula })
 			}
 			Element(node) if is_alternate_content(node.name) => return Err(UnsupportedWorksheetMarkup({ path, container: Cell(reference) }))
 			_ => {}
@@ -783,10 +829,53 @@ read_cell = |path, strings, row, previous, element| {
 	}
 	kind = attribute(element.attributes, "t") ?? "n"
 	value = cell_value(strings, kind, $raw, $inline) ? |reason| InvalidCell({ path, reference, reason })
-	Ok({ reference, column, style, value, formula: $formula })
+	Ok({ column, style: Xlsx.Style.(style), value, formula: $formula })
 }
 
-cell_value : List(Str), Str, Try(Str, [Missing]), Str -> Try(Xlsx.Value, [Reference, Style, Value, Type, SharedStringIndex])
+# The formula types of ST_CellFormulaType. The calculation hints ca, aca
+# and bx, and the deleted-input flags of data tables, are not modelled.
+read_formula : ElementData -> Try(Xlsx.Formula, [Invalid])
+read_formula = |node| {
+	text = text_content(node)
+	attr = |name| attribute(node.attributes, name).map_ok(trim_xml_space).map_err(|_| Invalid)
+	match attr("t") ?? "normal" {
+		"normal" => Ok(Formula(text))
+		"shared" => {
+			group = xml_index(attr("si")?, U32.from_str) ? |_| Invalid
+			role = match attr("ref") {
+				Ok(range) => Source({ text, range })
+				Err(_) => Member
+			}
+			Ok(SharedFormula({ group, role }))
+		}
+		"array" => Ok(ArrayFormula({ text, range: attr("ref")? }))
+		"dataTable" => {
+			range = attr("ref")?
+			first = attr("r1")?
+			input =
+				if xml_flag(attr("dt2D"))? {
+					RowAndColumn({ row: first, column: attr("r2")? })
+				} else if xml_flag(attr("dtr"))? {
+					Row(first)
+				} else {
+					Column(first)
+				}
+			Ok(DataTableFormula({ range, input }))
+		}
+		_ => Err(Invalid)
+	}
+}
+
+# An optional xsd:boolean attribute that defaults to false.
+xml_flag : Try(Str, [Invalid]) -> Try(Bool, [Invalid])
+xml_flag = |value|
+	match value {
+		Ok("1") | Ok("true") => Ok(Bool.True)
+		Ok("0") | Ok("false") | Err(_) => Ok(Bool.False)
+		Ok(_) => Err(Invalid)
+	}
+
+cell_value : List(Str), Str, Try(Str, [Missing]), Str -> Try(Xlsx.Value, [Reference, Style, Value, Type, SharedStringIndex, Formula])
 cell_value = |strings, kind, raw, inline| {
 	if kind == "inlineStr" {
 		return Ok(Text(inline))
@@ -819,7 +908,7 @@ cell_value = |strings, kind, raw, inline| {
 			# separators. Worksheet numeric values use finite decimal doubles.
 			if value.to_utf8().all(|byte| is_digit(byte) or byte == '.' or byte == '+' or byte == '-' or byte == 'e' or byte == 'E') {
 				match F64.from_str(value) {
-					Ok(number) if number.is_finite() => Ok(Number(value))
+					Ok(number) if number.is_finite() => Ok(Number(Xlsx.Number.(value)))
 					_ => Err(Value)
 				}
 			} else {
@@ -831,11 +920,24 @@ cell_value = |strings, kind, raw, inline| {
 			content = strings.get(index) ? |_| SharedStringIndex
 			Ok(Text(content))
 		}
-		"e" => Ok(Error(value))
-		"d" => Ok(Date(value))
+		"e" => Ok(Error(cell_error(value)))
+		"d" => Ok(IsoDate(value))
 		_ => Err(Type)
 	}
 }
+
+cell_error : Str -> Xlsx.CellError
+cell_error = |code|
+	match code {
+		"#NULL!" => Null
+		"#DIV/0!" => DivZero
+		"#VALUE!" => BadValue
+		"#REF!" => BadRef
+		"#NAME?" => BadName
+		"#NUM!" => BadNum
+		"#N/A" => NotAvailable
+		_ => Other(code)
+	}
 
 is_digit : U8 -> Bool
 is_digit = |byte| byte >= '0' and byte <= '9'
@@ -1125,13 +1227,64 @@ expect {
 		{
 			number: 3,
 			cells: [
-				{ reference: "B3", column: 2, style: NoStyle, value: Boolean(Bool.True), formula: NoFormula },
-				{ reference: "C3", column: 3, style: NoStyle, value: Number("3.0"), formula: Formula({ text: "SUM(1,2)", attributes: [{ name: "t", value: "array" }, { name: "ref", value: "C3" }] }) },
+				{ column: 2, style: Xlsx.Style.(0), value: Boolean(Bool.True), formula: Constant },
+				{ column: 3, style: Xlsx.Style.(0), value: Number(Xlsx.Number.("3.0")), formula: ArrayFormula({ text: "SUM(1,2)", range: "C3" }) },
 			],
 		},
-		{ number: 4, cells: [{ reference: "A4", column: 1, style: Style(2), value: Text(" a\r😀_x0042_"), formula: NoFormula }] },
+		{ number: 4, cells: [{ column: 1, style: Xlsx.Style.(2), value: Text(" a\r😀_x0042_"), formula: Constant }] },
 	]
 }
+
+## Numbers keep their spelling and convert exactly to Dec where Dec can hold them.
+expect {
+	rows = test_sheet("<s:row><s:c><s:v>0.1</s:v></s:c><s:c><s:v>1e25</s:v></s:c><s:c><s:v>1.0</s:v></s:c><s:c><s:v>1</s:v></s:c></s:row>")?
+	numbers = rows.first()?.cells.map(
+		|cell|
+			match cell.value {
+				Number(number) => Ok(number)
+				_ => Err(NotANumber)
+			},
+	)
+	match numbers {
+		[Ok(tenth), Ok(huge), Ok(one), Ok(also_one)] =>
+			tenth.to_dec() == Ok(0.1) and huge.to_dec() == Err(Unrepresentable) and huge.to_f64() == 1e25 and one == also_one and one.to_str() == "1.0"
+		_ => Bool.False
+	}
+}
+
+## Error values are tags, with unfamiliar codes kept as spelled.
+expect {
+	codes = ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#SPILL!"]
+	cells = Str.join_with(codes.map(|code| "<s:c t='e'><s:v>${code}</s:v></s:c>"), "")
+	rows = test_sheet("<s:row>${cells}<s:c t='d'><s:v>2025-02-03</s:v></s:c></s:row>")?
+	rows.first()?.cells.map(|cell| cell.value) == [Error(Null), Error(DivZero), Error(BadValue), Error(BadRef), Error(BadName), Error(BadNum), Error(NotAvailable), Error(Other("#SPILL!")), IsoDate("2025-02-03")]
+}
+
+## Each formula type of the file format has its own tag.
+expect {
+	rows = test_sheet("<s:row><s:c><s:f t='shared' ref=' A1:A2 ' si='0'>B1</s:f></s:c><s:c><s:f t='shared' si=' 0 '/></s:c><s:c><s:f ca='1' t='normal'>NOW()</s:f></s:c><s:c><s:f t='dataTable' ref='D1:E2' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dtr='1' r1='A9'/></s:c><s:c><s:f t='dataTable' ref='D1:E2' dt2D='true' r1='A9' r2='B9'/></s:c></s:row>")?
+	rows.first()?.cells.map(|cell| cell.formula) == [
+		SharedFormula({ group: 0, role: Source({ text: "B1", range: "A1:A2" }) }),
+		SharedFormula({ group: 0, role: Member }),
+		Formula("NOW()"),
+		DataTableFormula({ range: "D1:E2", input: Column("A9") }),
+		DataTableFormula({ range: "D1:E2", input: Row("A9") }),
+		DataTableFormula({ range: "D1:E2", input: RowAndColumn({ row: "A9", column: "B9" }) }),
+	]
+}
+
+## A formula missing what its type requires is a located error.
+expect {
+	invalid = Err(InvalidCell({ path: "separate/data.xml", reference: "A1", reason: Formula }))
+	["<s:f t='shared'/>", "<s:f t='array'>1</s:f>", "<s:f t='dataTable' ref='A1'/>", "<s:f t='dataTable' ref='A1' r1='B1' dt2D='1'/>", "<s:f t='dataTable' ref='A1' r1='B1' dtr='yes'/>", "<s:f t='other'/>"]
+		.all(|body| test_sheet("<s:row><s:c>${body}</s:c></s:row>") == invalid)
+}
+
+## Cell references name a row and a column.
+expect Xlsx.cell_reference({ row: 7, column: 2 }) == "B7" and Xlsx.cell_reference({ row: 1_048_576, column: 16_384 }) == "XFD1048576"
+
+## An implicit column after XFD is located by the reference it would have had.
+expect test_sheet("<s:row r='7'><s:c r='XFD7'/><s:c/></s:row>") == Err(InvalidCell({ path: "separate/data.xml", reference: "XFE7", reason: Reference }))
 
 ## A reference outside Excel's column bounds returns a located error.
 expect test_sheet("<s:row><s:c r='XFE1'/></s:row>") == Err(InvalidCell({ path: "separate/data.xml", reference: "XFE1", reason: Reference }))
@@ -1180,7 +1333,11 @@ expect {
 ## XML whitespace in row and style indexes is ignored. Decimal cell spelling is retained.
 expect {
 	rows = test_sheet("<s:row r='  +2 '><s:c r='A2' s='  0  '><s:v> +.50E+1 </s:v></s:c></s:row>")?
-	rows == [{ number: 2, cells: [{ reference: "A2", column: 1, style: Style(0), value: Number("+.50E+1"), formula: NoFormula }] }]
+	cell = rows.first()?.cells.first()?
+	cell.style.xf_index() == 0 and match cell.value {
+		Number(number) => number.to_str() == "+.50E+1" and number.to_dec() == Ok(5) and number.to_f64() == 5
+		_ => Bool.False
+	}
 }
 
 ## Missing or empty non-string caches are blank. An explicit empty string cache is text.
@@ -1188,7 +1345,7 @@ expect {
 	rows = test_sheet("<s:row><s:c t='b'><s:f>TRUE()</s:f><s:v/></s:c><s:c t='e'><s:v> </s:v></s:c><s:c t='d'/><s:c t='s'><s:v/></s:c><s:c t='str'><s:v/></s:c><s:c t='str'/><s:c t='b'><s:v>0</s:v></s:c></s:row>")?
 	row = rows.first()?
 	row.cells.map(|cell| cell.value) == [Blank, Blank, Blank, Blank, Text(""), Blank, Boolean(Bool.False)]
-		and (row.cells.first()?.formula == Formula({ text: "TRUE()", attributes: [] }))
+		and (row.cells.first()?.formula == Formula("TRUE()"))
 }
 
 ## Spreadsheet integers and numeric cell values do not accept Roc's literal syntax or non-finite doubles.
