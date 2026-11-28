@@ -1110,6 +1110,18 @@ saves used 2.4% and 4.9% more CPU. The mixed archive changed by less than
 passed. Every edited stream matched the control bytes and passed CRC
 verification.
 
+In matched two-second profiles during 140 edited ZIP64 saves, the main
+thread recorded 1,669 samples in each build. Direct copy samples fell
+from 179 to 93. Native instruction attribution identified the ASCII
+uppercase scan before replacement lookup as the hottest location in the
+current inlined stream loop. The same scan was present in the older
+out-of-line step. Both emitted the same archive and passed CRC checks.
+
+Reusing original local-record bytes would require matching the exact
+header and filename the writer emits. A field audit found zero eligible
+records across the many-entry, mixed, opaque-payload, long-name, and
+ZIP64 fixtures. All had different general-purpose flags or timestamps.
+
 On top of the published ZIP source directly, the four-appends local
 header used 2.4–2.9% less CPU on full traversal, 3.9–4.2% less for the
 two partial traversals, and 2.9% less for many-entry whole repacks.
