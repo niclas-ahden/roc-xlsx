@@ -252,7 +252,9 @@ Xlsx :: [].{
 		ChecksumMismatch(Str),
 	]
 
-	## An indexed archive. Worksheet parts are extracted only when requested.
+	## An opened workbook: its sheet list, shared strings, cell formats and
+	## date system, with the original package for saving. Worksheet parts are
+	## inflated only when their rows are read or replaced.
 	Workbook :: {
 		archive : Archive,
 		worksheets : List(SheetEntry),
@@ -276,10 +278,11 @@ Xlsx :: [].{
 			Ok({ workbook, index, entry })
 		}
 
-		## Save the workbook as XLSX bytes. Every part keeps its name and its
-		## compressed payload; the ZIP headers and directory are written
-		## afresh. Opening checked that each entry can be copied, so saving
-		## cannot fail.
+		## Save the workbook as XLSX bytes, with its parts in their original
+		## order. A part no edit changed keeps its name and its compressed
+		## payload; an edited part is compressed afresh. The ZIP headers and
+		## directory are written anew. Opening checked that each entry can be
+		## copied, so saving cannot fail.
 		to_bytes : Workbook -> List(U8)
 		to_bytes = |workbook| Archive.to_bytes(workbook.archive)
 
