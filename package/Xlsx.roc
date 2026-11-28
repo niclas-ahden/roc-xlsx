@@ -230,7 +230,7 @@ Xlsx :: [].{
 		InvalidXml({ part : Str, line : U64, column : U64, problem : Str }),
 		UnexpectedRoot({ part : Str, expected : Str }),
 		InvalidContainer({ part : Str, name : Str, reason : [Missing, Duplicate] }),
-		UnsupportedWorksheetMarkup({ part : Str, container : [Worksheet, SheetData, Row(U32), Cell(Str)] }),
+		UnsupportedWorksheetMarkup({ part : Str }),
 		InvalidRow({ part : Str, number : Str, reason : [Number, Order] }),
 		InvalidCell({ part : Str, reference : Str, reason : [Reference, Order, Style, Value, Type, SharedStringIndex, Formula] }),
 	]
@@ -412,7 +412,7 @@ Xlsx :: [].{
 		InvalidSheetName({ name : Str, problem : [Empty, TooLong, ForbiddenCharacter(Str), EdgeApostrophe, Reserved] }),
 		DuplicateSheetName(Str),
 		UnwritableRow({ sheet : Str, number : U64, reason : [Number] }),
-		UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, TextTooLong, IsoDate] }),
+		UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, TextTooLong, IsoDate, ErrorCode] }),
 	]
 
 	## Why rows cannot replace a worksheet's: a row or cell that the file
@@ -420,7 +420,7 @@ Xlsx :: [].{
 	## cannot be read.
 	EditError : [
 		UnwritableRow({ sheet : Str, number : U64, reason : [Number, Order] }),
-		UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, Order, Style, TextTooLong, IsoDate, Formula] }),
+		UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, Order, Style, TextTooLong, IsoDate, ErrorCode, Formula] }),
 		Unreadable(RowsError),
 	]
 
@@ -439,7 +439,9 @@ Xlsx :: [].{
 	## `: \ / ? * [ ]` or a control character, no apostrophe at either end,
 	## not `History`, and unique without regard to case. A sheet holds at
 	## most 1,048,576 rows and 16,384 columns, and a cell at most 32,767
-	## characters of text. An `IsoDate` is an ISO 8601 date, `2025-02-03`,
+	## characters of text. An `Error(Other(code))` has a code the other
+	## error tags do not name, such as `#SPILL!`, without surrounding
+	## whitespace. An `IsoDate` is an ISO 8601 date, `2025-02-03`,
 	## or date and time, `2025-02-03T12:45:00`, with an optional fraction of a
 	## second and `Z` or offset.
 	##
@@ -926,7 +928,7 @@ Failure : [
 	InvalidSheet({ part : Str, problem : [MissingName, DuplicateName(Str), MissingRelationshipId(Str), InvalidState({ name : Str, state : Str })] }),
 	InvalidStylesheet({ part : Str, problem : [MissingNumberFormatId, InvalidNumberFormatId(Str), MissingFormatCode(U32)] }),
 	InvalidContainer({ part : Str, name : Str, reason : [Missing, Duplicate] }),
-	UnsupportedWorksheetMarkup({ part : Str, container : [Worksheet, SheetData, Row(U32), Cell(Str)] }),
+	UnsupportedWorksheetMarkup({ part : Str }),
 	InvalidRow({ part : Str, number : Str, reason : [Number, Order] }),
 	InvalidCell({ part : Str, reference : Str, reason : [Reference, Order, Style, Value, Type, SharedStringIndex, Formula] }),
 ]
@@ -1119,6 +1121,11 @@ read_sheet = |path, relationships, source, element| {
 	raw_name = attribute(element.attributes, "name") ? |_| InvalidSheet({ part: path, problem: MissingName })
 	name = decode_xstring(raw_name)
 	rel_attr = element.attributes.find_first(|item| item.name.local == "id" and (item.name.namespace == Uri(office_rel_ns) or item.name.namespace == Uri(strict_office_rel_ns))) ? |_| InvalidSheet({ part: path, problem: MissingRelationshipId(name) })
+	# Excel writes an empty id for a sheet it keeps no part for, such as a
+	# macro module sheet. It names no relationship, so no worksheet.
+	if trim_xml_space(rel_attr.value).is_empty() {
+		return Ok(Err(NotWorksheet(name)))
+	}
 	rel = relationships.get(rel_attr.value) ? |_| MissingRelationship({ part: path, id: rel_attr.value })
 	if !is_relationship_type(rel, "worksheet") {
 		return Ok(Err(NotWorksheet(name)))
@@ -1158,6 +1165,7 @@ Walker : {
 	matched : U64,
 	saw_container : Bool,
 	worksheet_alternate : Bool,
+	pending : List(ElementData),
 }
 
 walker : Part, Xlsx.Limits, NamespaceFamily, List(Str), [WorksheetGrid, AnyContainers] -> Try(Walker, Failure)
@@ -1175,11 +1183,17 @@ walker = |part, limits, family, names, containers| {
 		matched: 0,
 		saw_container: Bool.False,
 		worksheet_alternate: Bool.False,
+		pending: [],
 	})
 }
 
 walk_next : Walker -> Try([Found(ElementData, Walker), Finished], Failure)
 walk_next = |state| {
+	# Elements of an AlternateContent's selected branch come first.
+	match state.pending.first() {
+		Ok(first) => return Ok(Found(first, { ..state, pending: state.pending.drop_first(1) }))
+		Err(_) => {}
+	}
 	path = state.part
 	names = state.names
 	check_worksheet = state.check_worksheet
@@ -1226,17 +1240,42 @@ walk_next = |state| {
 						$matched = $matched + 1
 					} else if $depth == 0 {
 						return Err(UnexpectedRoot({ part: path, expected: names.first() ?? "" }))
-					} else if check_worksheet and $depth == $matched and is_alternate_content(start.name) {
-						if $matched == parent_depth {
-							# This may wrap non-grid content such as a drawing.
-							# Only require a diagnosis here when the grid is absent.
-							$worksheet_alternate = Bool.True
-						} else {
-							return Err(UnsupportedWorksheetMarkup({ part: path, container: SheetData }))
-						}
+					} else if check_worksheet and $depth == $matched and $matched == parent_depth and is_alternate_content(start.name) {
+						# This may wrap non-grid content such as a drawing.
+						# Only require a diagnosis here when the grid is absent.
+						$worksheet_alternate = Bool.True
 					}
-					$depth = $depth + 1
-					$reader = rest
+					if $depth == $matched and $matched + 1 == names.len() and is_alternate_content(start.name) {
+						# Alternate content where the delivered elements stand
+						# contributes the elements of its selected branch.
+						match rest.element() {
+							Element(node, next) => {
+								target = names.last() ?? ""
+								found = selected([node]).keep_oks(
+									|child|
+										match child {
+											Element(element) if in_family(element.name, state.family) and element.name.local == target => Ok(element)
+											_ => Err(Skipped)
+										},
+								)
+								resumed = { ..state, reader: next, depth: $depth, matched: $matched, saw_container: $saw_container, worksheet_alternate: $worksheet_alternate }
+								match found.first() {
+									Ok(first) => return Ok(Found(first, { ..resumed, pending: found.drop_first(1) }))
+									Err(_) => {
+										$reader = next
+									}
+								}
+							}
+							Failed(error) => return Err(wrap_xml_error(error))
+							_ => {
+								{ line, column } = rest.location()
+								return Err(InvalidXml({ part: path, line, column, problem: "expected an element after its start tag" }))
+							}
+						}
+					} else {
+						$depth = $depth + 1
+						$reader = rest
+					}
 				}
 			}
 			Event(Text(_), rest) => {
@@ -1252,7 +1291,7 @@ walk_next = |state| {
 			Done => {
 				if check_worksheet and !$saw_container {
 					if $worksheet_alternate {
-						return Err(UnsupportedWorksheetMarkup({ part: path, container: Worksheet }))
+						return Err(UnsupportedWorksheetMarkup({ part: path }))
 					}
 					return Err(InvalidContainer({ part: path, name: parent_name, reason: Missing }))
 				}
@@ -1295,8 +1334,47 @@ next_row = |context, current, previous|
 		Err(failure) => Ok((Err(rows_error(failure)), Ended))
 	}
 
+markup_compatibility_ns : Str
+markup_compatibility_ns = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
 is_alternate_content : XmlNs.Name -> Bool
-is_alternate_content = |name| name.local == "AlternateContent" and name.namespace == Uri("http://schemas.openxmlformats.org/markup-compatibility/2006")
+is_alternate_content = |name| name.local == "AlternateContent" and name.namespace == Uri(markup_compatibility_ns)
+
+# Markup compatibility (ECMA-376 Part 3, 10.2): a consumer takes the first
+# Choice whose required namespaces it understands, else the Fallback. This
+# reader understands SpreadsheetML and none of the extensions a Choice exists
+# to require, so it takes the Fallback, if any, in place of each
+# AlternateContent, and nothing without one.
+selected : List(XmlNs.Node) -> List(XmlNs.Node)
+selected = |children| {
+	alternate = |child|
+		match child {
+			Element(element) => is_alternate_content(element.name)
+			Text(_) => Bool.False
+		}
+	if !children.any(alternate) {
+		return children
+	}
+	var $out = List.with_capacity(children.len())
+	for child in children {
+		match child {
+			Element(element) if is_alternate_content(element.name) => {
+				for branch in element.children {
+					match branch {
+						Element(fallback) if fallback.name.local == "Fallback" and fallback.name.namespace == Uri(markup_compatibility_ns) => {
+							$out = $out.concat(selected(fallback.children))
+						}
+						_ => {}
+					}
+				}
+			}
+			_ => {
+				$out = $out.append(child)
+			}
+		}
+	}
+	$out
+}
 
 read_row : Str, Context, U32, ElementData -> Try(Xlsx.Row, Failure)
 read_row = |path, context, previous, row| {
@@ -1322,14 +1400,13 @@ read_row = |path, context, previous, row| {
 
 	var $cells = List.with_capacity(row.children.len())
 	var $column = 0.U32
-	for child in row.children {
+	for child in selected(row.children) {
 		match child {
 			Element(element) if is_sheet_name(element.name, "c") => {
 				cell = read_cell(path, context, number, $column, element)?
 				$cells = $cells.append(cell)
 				$column = cell.column
 			}
-			Element(element) if is_alternate_content(element.name) => return Err(UnsupportedWorksheetMarkup({ part: path, container: Row(number) }))
 			_ => {}
 		}
 	}
@@ -1368,7 +1445,7 @@ read_cell = |path, context, row, previous, element| {
 	var $formula = Constant
 	var $raw = Err(Missing)
 	var $inline = ""
-	for child in element.children {
+	for child in selected(element.children) {
 		match child {
 			Element(node) if is_sheet_name(node.name, "v") => {
 				$raw = Ok(text_content(node))
@@ -1379,7 +1456,6 @@ read_cell = |path, context, row, previous, element| {
 			Element(node) if is_sheet_name(node.name, "f") => {
 				$formula = read_formula(node) ? |_| InvalidCell({ part: path, reference, reason: Formula })
 			}
-			Element(node) if is_alternate_content(node.name) => return Err(UnsupportedWorksheetMarkup({ part: path, container: Cell(reference) }))
 			_ => {}
 		}
 	}
@@ -1392,7 +1468,8 @@ read_cell = |path, context, row, previous, element| {
 # and bx, and the deleted-input flags of data tables, are not modelled.
 read_formula : ElementData -> Try(Xlsx.Formula, [Invalid])
 read_formula = |node| {
-	text = text_content(node)
+	# Formula text is an ST_Xstring, escaped as cell text is.
+	text = decode_xstring(text_content(node))
 	attr = |name| attribute(node.attributes, name).map_ok(trim_xml_space).map_err(|_| Invalid)
 	match attr("t") ?? "normal" {
 		"normal" => Ok(Formula(text))
@@ -1475,7 +1552,7 @@ cell_value = |context, is_date, kind, raw, inline| {
 			content = context.strings.get(index) ? |_| SharedStringIndex
 			Ok(Text(content))
 		}
-		"e" => Ok(Error(cell_error(value)))
+		"e" => Ok(Error(cell_error(decode_xstring(value))))
 		# A date cell holds an ISO 8601 date or date and time (18.17.4).
 		"d" => if (is_iso_date(value)) Ok(IsoDate(value)) else Err(Value)
 		_ => Err(Type)
@@ -2125,20 +2202,57 @@ expect {
 
 # The arbitrary prefix confirms the namespace, not the spelling, determines
 # whether the wrapper is markup compatibility.
-alternate_with_fallback : Str -> Str
-alternate_with_fallback = |body| "<compat:AlternateContent xmlns:compat='http://schemas.openxmlformats.org/markup-compatibility/2006'><compat:Choice Requires='s'>${body}</compat:Choice><compat:Fallback>${body}</compat:Fallback></compat:AlternateContent>"
+alternate : Str, Str -> Str
+alternate = |choice, fallback| "<compat:AlternateContent xmlns:compat='http://schemas.openxmlformats.org/markup-compatibility/2006'><compat:Choice xmlns:ext='urn:extension' Requires='ext'>${choice}</compat:Choice><compat:Fallback>${fallback}</compat:Fallback></compat:AlternateContent>"
 
-## AlternateContent at worksheet data positions cannot silently drop whole rows or caches.
+alternate_with_fallback : Str -> Str
+alternate_with_fallback = |body| alternate(body, body)
+
+## Alternate content contributes its Fallback's rows, cells and caches, never its Choice's.
 expect {
-	path = "separate/data.xml"
-	grid_wrapper = alternate_with_fallback("<s:sheetData><s:row/></s:sheetData>")
-	row_wrapper = alternate_with_fallback("<s:row r='2'><s:c><s:v>1</s:v></s:c></s:row>")
-	cell_wrapper = alternate_with_fallback("<s:c r='B2'><s:v>1</s:v></s:c>")
-	cache_wrapper = alternate_with_fallback("<s:v>1</s:v>")
-	test_worksheet(grid_wrapper, {}) == Err(UnsupportedWorksheetMarkup({ part: path, container: Worksheet }))
-		and test_sheet("<s:row/>${row_wrapper}") == Err(UnsupportedWorksheetMarkup({ part: path, container: SheetData }))
-		and test_sheet("<s:row r='2'><s:c r='A2'/>${cell_wrapper}</s:row>") == Err(UnsupportedWorksheetMarkup({ part: path, container: Row(2) }))
-		and test_sheet("<s:row><s:c r='C1'><s:f>1</s:f>${cache_wrapper}</s:c></s:row>") == Err(UnsupportedWorksheetMarkup({ part: path, container: Cell("C1") }))
+	values = |rows| rows.map(|row| (row.number, row.cells.map(|cell| (cell.column, cell.value))))
+	rows = test_sheet(
+		Str.join_with(
+			[
+				"<s:row/>",
+				alternate("<s:row r='2'><s:c><s:v>9</s:v></s:c></s:row>", "<s:row r='2'><s:c><s:v>1</s:v></s:c></s:row><s:row r='3'/>"),
+				"<s:row r='4'><s:c r='A4'/>${alternate("<s:c r='B4'><s:v>9</s:v></s:c>", "<s:c r='C4'><s:v>2</s:v></s:c>")}</s:row>",
+				"<s:row><s:c r='C5'><s:f>1</s:f>${alternate("<s:v>9</s:v>", "<s:v>3</s:v>")}</s:c><s:c>${alternate("<s:v>9</s:v>", "")}</s:c></s:row>",
+				alternate("<s:row r='6'/>", alternate("<s:row r='6'/>", "<s:row r='7'/>")),
+			],
+			"",
+		),
+	)?
+	values(rows) == [
+		(1, []),
+		(2, [(1, Number(Xlsx.Number.("1")))]),
+		(3, []),
+		(4, [(1, Blank), (3, Number(Xlsx.Number.("2")))]),
+		(5, [(3, Number(Xlsx.Number.("3"))), (4, Blank)]),
+		(7, []),
+	]
+}
+
+## A selected row is checked like any other, and the grid itself cannot be alternate content.
+expect {
+	part = "separate/data.xml"
+	test_sheet("<s:row r='2'/>${alternate("", "<s:row r='1'/>")}") == Err(InvalidRow({ part, number: "1", reason: Order }))
+		and test_worksheet(alternate_with_fallback("<s:sheetData><s:row/></s:sheetData>"), {}) == Err(UnsupportedWorksheetMarkup({ part: part }))
+}
+
+## Cell formats inside alternate content are counted from their Fallback.
+expect {
+	xfs = "<xf/>${alternate("<xf numFmtId='14'/><xf numFmtId='14'/>", "<xf numFmtId='164'/>")}<xf numFmtId='1'/>"
+	rows = test_styled("<numFmt numFmtId='164' formatCode='0.0'/>", xfs, "<row><c s='1'><v>1</v></c><c s='2'><v>2</v></c></row>", Date1900)?
+	rows.first()?.cells.map(|cell| cell.style.number_format()) == [Code("0.0"), Code("0")]
+		and test_styled("", xfs, "<row><c s='3'/></row>", Date1900) == Err(Rows(InvalidCell({ part: "s.xml", reference: "A1", reason: Style })))
+}
+
+## A sheet with an empty relationship id has no part, so it is not a worksheet, but its name is taken.
+expect {
+	opened = test_open("<sheet name='Module' r:id=''/><sheet name='A' r:id='s'/>", "")?
+	opened.sheets().map(|sheet| sheet.name()) == ["A"]
+		and test_open("<sheet name='A' r:id=''/><sheet name='a' r:id='s'/>", "").map_ok(|_| {}) == Err(InvalidSheet({ part: "book.xml", problem: DuplicateName("a") }))
 }
 
 ## Worksheet-level drawing variants and similarly named foreign markup remain skippable.
@@ -2184,9 +2298,16 @@ sheet_name_problem = |name| {
 	if utf16_length(name) > max_sheet_name {
 		return Err(TooLong)
 	}
-	for byte in name.to_utf8() {
-		if byte < 0x20 or [':', '\\', '/', '?', '*', '[', ']'].contains(byte) {
+	bytes = name.to_utf8()
+	for (index, byte) in bytes.map_with_index(|byte, index| (index, byte)) {
+		# C0 controls, DEL and ASCII punctuation are one byte; a C1 control,
+		# U+0080 to U+009F, is 0xC2 followed by 0x80 to 0x9F.
+		next = bytes.get(index + 1) ?? 0
+		if byte < 0x20 or byte == 0x7F or [':', '\\', '/', '?', '*', '[', ']'].contains(byte) {
 			return Err(ForbiddenCharacter(Str.from_utf8_lossy([byte])))
+		}
+		if byte == 0xC2 and next >= 0x80 and next <= 0x9F {
+			return Err(ForbiddenCharacter(Str.from_utf8_lossy([byte, next])))
 		}
 	}
 	if name.starts_with("'") or name.ends_with("'") {
@@ -2264,11 +2385,14 @@ is_range = |text|
 
 # What a value needs besides its coordinates: text Excel can hold and a
 # well-formed ISO date.
-value_problem : Xlsx.Value -> Try({}, [TextTooLong, IsoDate, ..others])
+value_problem : Xlsx.Value -> Try({}, [TextTooLong, IsoDate, ErrorCode, ..others])
 value_problem = |value|
 	match value {
 		Text(text) if utf16_length(text) > max_cell_text => Err(TextTooLong)
 		IsoDate(text) if !is_iso_date(text) => Err(IsoDate)
+		# An Other code reads back as itself only when it is a code the
+		# classic tags do not name, without the whitespace a reader trims.
+		Error(Other(code)) if code.is_empty() or trim_xml_space(code) != code or cell_error(code) != Other(code) => Err(ErrorCode)
 		_ => Ok({})
 	}
 
@@ -2292,7 +2416,7 @@ formula_problem = |formula| {
 # A created worksheet: rows of values from A1, blanks left out. Each row is
 # checked and rendered before the next is read, so the XML tree only ever
 # holds one row.
-created_worksheet : Str, List(List(Xlsx.Value)) -> Try(List(U8), [UnwritableRow({ sheet : Str, number : U64, reason : [Number] }), UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, TextTooLong, IsoDate] }), ..others])
+created_worksheet : Str, List(List(Xlsx.Value)) -> Try(List(U8), [UnwritableRow({ sheet : Str, number : U64, reason : [Number] }), UnwritableCell({ sheet : Str, row : U64, column : U64, reason : [Column, TextTooLong, IsoDate, ErrorCode] }), ..others])
 created_worksheet = |sheet, values| {
 	var $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<worksheet xmlns=\"${xmlns_spreadsheetml}\"><sheetData>".to_utf8()
 	var $index = 0.U64
@@ -2528,8 +2652,9 @@ styles_xml = {
 # parts that record calculation, which an edit makes stale.
 Metadata : { workbook : Str, relationships : Str, calc_chain : [NoChain, Chain({ part : Str, id : Str })] }
 
-# An element of a part, with the source range of its start tag and of the
-# whole element. Elements are recorded to a depth of two below the root.
+# An element of a part, with the source range of its start tag and, for the
+# root and its children, of the whole element. Elements are recorded to a
+# depth of two below the root.
 Mark : { depth : U64, name : XmlNs.Name, attributes : List(XmlNs.SourceAttribute), start : U64, tag_end : U64, end : U64 }
 
 MarkState : { depth : U64, open : List([Kept(U64), Skipped]), marks : List(Mark), declaration : [NoDeclaration, Declaration({ start : U64, end : U64 })] }
@@ -2544,32 +2669,33 @@ marks = |part, limits| {
 		part.text,
 		props,
 		initial,
-		|state, event|
+		|{ depth, open, marks: recorded, declaration }, event|
 			match event {
 				Start({ name, attributes, span, empty }) => {
-					kept = state.depth <= 2
-					mark = { depth: state.depth, name, attributes: if (kept) attributes else [], start: span.start, tag_end: span.end, end: span.end }
-					marked = if (kept) state.marks.append(mark) else state.marks
+					# Elements below the root's children are recorded by their
+					# start tags only: only the root's children are replaced or
+					# removed whole, so only their ends are tracked.
+					found = if depth <= 2 recorded.append({ depth, name, attributes, start: span.start, tag_end: span.end, end: span.end }) else recorded
 					if empty {
-						{ ..state, marks: marked }
+						{ depth, open, marks: found, declaration }
 					} else {
-						opened = if (kept) Kept(state.marks.len()) else Skipped
-						{ ..state, marks: marked, depth: state.depth + 1, open: state.open.append(opened) }
+						opened = if depth <= 1 Kept(found.len() - 1) else Skipped
+						{ depth: depth + 1, open: open.append(opened), marks: found, declaration }
 					}
 				}
 				End(span) => {
-					closed = match state.open.last() {
+					closed = match open.last() {
 						Ok(Kept(index)) =>
-							match state.marks.get(index) {
-								Ok(mark) => state.marks.set(index, { ..mark, end: span.end }) ?? state.marks
-								Err(_) => state.marks
+							match recorded.get(index) {
+								Ok(mark) => recorded.set(index, { ..mark, end: span.end }) ?? recorded
+								Err(_) => recorded
 							}
-						_ => state.marks
+						_ => recorded
 					}
-					{ ..state, marks: closed, depth: state.depth - 1, open: state.open.drop_last(1) }
+					{ depth: depth - 1, open: open.drop_last(1), marks: closed, declaration }
 				}
-				Declaration(span) => { ..state, declaration: Declaration(span) }
-				_ => state
+				Declaration(span) => { depth, open, marks: recorded, declaration: Declaration(span) }
+				_ => { depth, open, marks: recorded, declaration }
 			},
 	) ? |error| xml_failure(part.path, error)
 	Ok({ marks: read.marks, declaration: read.declaration })
@@ -2620,22 +2746,26 @@ edited_worksheet : Part, Xlsx.Limits, List(Xlsx.Row), [Date1900, Date1904] -> Tr
 edited_worksheet = |part, limits, rows, system| {
 	read = marks(part, limits)?
 	grid = read.marks.find_first(|mark| mark.depth == 1 and is_sheet_name(mark.name, "sheetData")) ? |_| InvalidContainer({ part: part.path, name: "sheetData", reason: Missing })
-	var $attributes = Dict.empty()
-	var $previous = 0.U32
-	for mark in read.marks {
-		if mark.depth == 2 and mark.start > grid.start and mark.end <= grid.end and is_sheet_name(mark.name, "row") {
-			number = match source_attribute(mark.attributes, "r") {
-				Ok(item) => xml_index(item.value, U32.from_str) ?? ($previous + 1)
-				Err(_) => $previous + 1
+	# The rows a reader sees, alternate content selected as it selects it.
+	attributes = fold_elements(
+		part,
+		limits,
+		Spreadsheet,
+		["worksheet", "sheetData", "row"],
+		WorksheetGrid,
+		{ previous: 0.U32, rows: Dict.empty() },
+		|state, row| {
+			number = match attribute(row.attributes, "r") {
+				Ok(raw) => xml_index(raw, U32.from_str) ?? (state.previous + 1)
+				Err(_) => state.previous + 1
 			}
-			$previous = number
-			kept = mark.attributes
+			kept = row.attributes
 				.keep_if(|item| !(item.name.namespace == NoNamespace and (item.name.local == "r" or item.name.local == "spans")))
 				.map(|item| (qualified(item.name), item.value))
-			$attributes = $attributes.insert(number, kept)
-		}
-	}
-	data = sheet_data(name_prefix(grid.name), rows, system, $attributes)
+			Ok({ previous: number, rows: state.rows.insert(number, kept) })
+		},
+	)?
+	data = sheet_data(name_prefix(grid.name), rows, system, attributes.rows)
 	dimension = read.marks
 		.keep_if(|mark| mark.depth == 1 and is_sheet_name(mark.name, "dimension"))
 		.map(|mark| { start: mark.start, end: mark.end, insert: [] })
@@ -2903,6 +3033,9 @@ expect {
 		and invalid(Str.repeat("😀", 16), TooLong)
 		and invalid("a/b", ForbiddenCharacter("/"))
 		and invalid("tab\t", ForbiddenCharacter("\t"))
+		and invalid("del\u(7F)", ForbiddenCharacter("\u(7F)"))
+		and invalid("next line\u(85)", ForbiddenCharacter("\u(85)"))
+		and named("é\u(A0)ß").is_ok()
 		and invalid("'quoted", EdgeApostrophe)
 		and invalid("HISTORY", Reserved)
 		and named("it's").is_ok()
@@ -2912,6 +3045,18 @@ expect {
 		and Xlsx.create([{ name: "S", rows: [[Text(long_text)]] }]).is_ok()
 		and Xlsx.create([{ name: "S", rows: [[Text(long_text.concat("é"))]] }]).map_ok(|_| {}) == Err(UnwritableCell({ sheet: "S", row: 1, column: 1, reason: TextTooLong }))
 		and Xlsx.create([{ name: "S", rows: [[IsoDate("2025-02-30")]] }]).map_ok(|_| {}) == Err(UnwritableCell({ sheet: "S", row: 1, column: 1, reason: IsoDate }))
+}
+
+## Error codes and formula text round-trip, escapes included; an Other code must read back as itself.
+expect {
+	cell = |column, value, formula| { column, value, formula, style: { xf: 0, format: Code("General") } }
+	workbook = Xlsx.open(Xlsx.create([{ name: "S", rows: [[Text("x")]] }])?, {})?
+	rows = [{ number: 1, cells: [cell(1, Error(Other("#SPILL!")), Formula("a\u(1)b")), cell(2, Text("t"), Formula("x\r\ny")), cell(3, Blank, Formula("_x0041_")), cell(4, Error(Other("#BAD\u(7)")), Constant)] }]
+	edited = workbook.sheet("S")?.with_rows(rows)?
+	written = |code| Xlsx.create([{ name: "S", rows: [[Error(Other(code))]] }]).map_ok(|_| {})
+	Xlsx.open(edited.to_bytes(), {})?.sheet("S")?.read_rows()? == rows
+		and ["", " #X", "#N/A", "#DIV/0!"].all(|code| written(code) == Err(UnwritableCell({ sheet: "S", row: 1, column: 1, reason: ErrorCode })))
+		and written("#CALC!").is_ok()
 }
 
 ## ISO dates are dates, or dates and times with optional seconds, fraction and zone.

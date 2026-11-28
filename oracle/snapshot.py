@@ -87,6 +87,31 @@ def decode_text(text):
     return unescaped.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
 
 
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def compatible(element):
+    """Children with each mc:AlternateContent replaced by its Fallback's
+    children (ECMA-376 Part 3, 10.2). This reader understands no namespace
+    a Choice can require, so it always takes the Fallback, if any."""
+    for child in element:
+        if child.tag == f"{{{MC}}}AlternateContent":
+            fallback = child.find(f"{{{MC}}}Fallback")
+            if fallback is not None:
+                yield from compatible(fallback)
+        else:
+            yield child
+
+
+def children(element, ns, local):
+    return [child for child in compatible(element) if child.tag == f"{{{ns['s']}}}{local}"]
+
+
+def child(element, ns, local):
+    found = children(element, ns, local)
+    return found[0] if found else None
+
+
 def rich_string(container, ns):
     # Reading only these child paths avoids expanding phonetic annotations.
     return "".join(
@@ -137,10 +162,11 @@ def styles(archive, parts, rels):
     sheet, ns = xml(archive, parts[styles_path.translate(ASCII_LOWER)], "styleSheet")
     custom = {
         int(item.attrib["numFmtId"]): decode_text(item.attrib["formatCode"])
-        for item in sheet.findall("s:numFmts/s:numFmt", ns)
+        for numFmts in sheet.findall("s:numFmts", ns)
+        for item in children(numFmts, ns, "numFmt")
     }
     formats = []
-    for xf in sheet.findall("s:cellXfs/s:xf", ns):
+    for xf in (xf for cellXfs in sheet.findall("s:cellXfs", ns) for xf in children(cellXfs, ns, "xf")):
         number = int(xf.get("numFmtId", "0"))
         code = custom.get(number, BUILTIN_FORMATS.get(number))
         formats.append({"builtin": number} if code is None else {"code": code})
@@ -193,9 +219,10 @@ def cell_reference(column, row):
 
 def cell_value(cell, shared, ns, number_format, system):
     kind = cell.get("t", "n")
-    value = cell.findtext("s:v", namespaces=ns)
+    v = child(cell, ns, "v")
+    value = None if v is None else (v.text or "")
     if kind == "inlineStr":
-        inline = cell.find("s:is", ns)
+        inline = child(cell, ns, "is")
         return "text", rich_string(inline, ns) if inline is not None else ""
     if value is None:
         return "blank", None
@@ -212,7 +239,10 @@ def cell_value(cell, shared, ns, number_format, system):
         if not DOUBLE.fullmatch(value):
             raise ValueError(f"not a numeric cell value: {value!r}")
         return "datetime", {"serial": value, "system": system, "parts": date_parts(float(value), system)}
-    return {"n": "number", "e": "error", "d": "isodate"}[kind], value
+    if kind == "e":
+        # An error code is an ST_Xstring, escaped as cell text is.
+        return "error", decode_text(value)
+    return {"n": "number", "d": "isodate"}[kind], value
 
 
 def formula(f):
@@ -220,7 +250,8 @@ def formula(f):
         return None
     if unknown := set(f.attrib) - FORMULA_ATTRIBUTES:
         raise ValueError(f"formula attributes outside the model: {sorted(unknown)}")
-    text = f.text or ""
+    # Formula text is an ST_Xstring, escaped as cell text is.
+    text = decode_text(f.text or "")
     attribute = lambda name: f.attrib[name].strip(" \t\r\n")
     flag = lambda name: f.get(name, "0").strip(" \t\r\n") in ("1", "true")
     match f.get("t", "normal").strip(" \t\r\n"):
@@ -246,14 +277,17 @@ def formula(f):
 
 def rows(worksheet, shared, ns, formats, system):
     row_number = 0
-    for row in worksheet.findall("s:sheetData/s:row", ns):
+    grids = worksheet.findall("s:sheetData", ns)
+    if len(grids) != 1:
+        raise ValueError("a worksheet has one sheetData, not inside alternate content")
+    for row in children(grids[0], ns, "row"):
         previous_row = row_number
         row_number = int(row.get("r", row_number + 1))
         if row_number <= previous_row:
             raise ValueError(f"row {row_number} does not follow row {previous_row}")
         column = 0
         cells = []
-        for cell in row.findall("s:c", ns):
+        for cell in children(row, ns, "c"):
             reference = cell.get("r")
             if reference is None:
                 column += 1
@@ -269,7 +303,7 @@ def rows(worksheet, shared, ns, formats, system):
             kind, value = cell_value(cell, shared, ns, formats[xf], system)
             cells.append({
                 "reference": reference, "column": column, "style": {"xf": xf, "format": formats[xf]},
-                "kind": kind, "value": value, "formula": formula(cell.find("s:f", ns)),
+                "kind": kind, "value": value, "formula": formula(child(cell, ns, "f")),
             })
         yield {"number": row_number, "cells": cells}
 
@@ -295,7 +329,10 @@ def snapshot(path):
         system = "1904" if use_1904 else "1900"
         sheets = []
         for sheet in workbook.findall("s:sheets/s:sheet", ns):
-            rel_id = sheet.get(f"{{{OFFICE}}}id") or sheet.attrib[f"{{{STRICT_OFFICE}}}id"]
+            rel_id = sheet.get(f"{{{OFFICE}}}id", sheet.get(f"{{{STRICT_OFFICE}}}id"))
+            if rel_id is not None and not rel_id.strip(" \t\r\n"):
+                # An empty id names no part: Excel writes one for a macro module sheet.
+                continue
             kind, part = rels[rel_id]
             if kind not in (f"{OFFICE}/worksheet", f"{STRICT_OFFICE}/worksheet"):
                 continue

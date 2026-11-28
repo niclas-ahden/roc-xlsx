@@ -309,6 +309,42 @@ def corpus(directory):
     write_zip(directory / "dates1900.xlsx", dates1900)
 
 
+    # Markup compatibility around cell formats, rows, cells and a cached
+    # value, with a Choice that differs from its Fallback, and a macro
+    # sheet whose empty relationship id names no part.
+    mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+    def alternate(choice, fallback):
+        return (f'<mc:AlternateContent {mc}><mc:Choice xmlns:ext="urn:roc-xlsx:extension" Requires="ext">{choice}</mc:Choice>'
+                f'<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>')
+    compatible_book = "xl/workbook.xml"
+    compatible_sheet = "xl/worksheets/sheet1.xml"
+    compatible_styles = "xl/styles.xml"
+    compatible = {
+        "[Content_Types].xml": content_types(compatible_book, [compatible_sheet], styles=compatible_styles),
+        "_rels/.rels": relationships([("book", "officeDocument", compatible_book, "")]),
+        compatible_book: (
+            f'{XML}<workbook xmlns="{SHEET}" xmlns:r="{OFFICE}"><sheets>'
+            '<sheet name="Data" sheetId="1" r:id="sheet"/><sheet name="Module" sheetId="2" r:id=""/></sheets></workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": relationships([("sheet", "worksheet", "worksheets/sheet1.xml", ""), ("styles", "styles", "styles.xml", "")]),
+        compatible_styles: (
+            f'{XML}<styleSheet xmlns="{SHEET}"><cellXfs count="3"><xf/>'
+            + alternate('<xf numFmtId="14"/><xf numFmtId="14"/>', '<xf numFmtId="2"/>')
+            + '<xf numFmtId="14"/></cellXfs></styleSheet>'
+        ),
+        compatible_sheet: worksheet(
+            '<row r="1"><c r="A1" s="1"><v>1.5</v></c><c r="B1" s="2"><v>45000</v></c></row>'
+            + alternate('<row r="2"><c r="A2"><v>9</v></c></row>', '<row r="2" ht="30" customHeight="1"><c r="A2" t="inlineStr"><is><t>fallback</t></is></c></row><row r="3"/>')
+            + '<row r="4"><c r="A4"><v>4</v></c>' + alternate('<c r="B4"><v>9</v></c>', alternate('<c r="C4"><v>9</v></c>', '<c r="D4"><v>4</v></c>')) + '</row>'
+            + '<row r="5"><c r="A5"><f>1+1</f>' + alternate('<v>9</v>', '<v>2</v>') + '</c><c r="B5">' + alternate('<v>9</v>', '') + '</c>'
+            # Formula text and error codes are ST_Xstrings, escapes included.
+            + '<c r="C5" t="str"><f>"a_x000D_b"&amp;_x005F_x0041_</f><v>a_x000D_b_x0041_</v></c><c r="D5" t="e"><v>#BAD_x0007_</v></c></row>'
+            + alternate('<row r="6"/>', ''),
+            before=f'<sheetPr {mc}/>',
+        ),
+    }
+    write_zip(directory / "compatibility.xlsx", compatible)
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)

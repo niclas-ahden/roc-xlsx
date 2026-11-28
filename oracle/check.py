@@ -19,7 +19,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from make_fixtures import corpus
-from snapshot import VERSION, pretty, snapshot
+from snapshot import VERSION, children, pretty, snapshot
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCAL_HEADER = struct.Struct("<4s5H3I2H")
@@ -223,10 +223,13 @@ def outside_rows(xml):
 
 
 def row_attributes(xml):
-    """Each row's attributes but its number and column span hint, by number."""
+    """Each row's attributes but its number and column span hint, by number,
+    for the rows a reader sees: those of each AlternateContent's Fallback."""
     rows, number = {}, 0
-    for row in ET.fromstring(xml).iter():
-        if row.tag.endswith("}row"):
+    root = ET.fromstring(xml)
+    ns = {"s": root.tag[1:].split("}")[0]}
+    for grid in root.findall("s:sheetData", ns):
+        for row in children(grid, ns, "row"):
             number = int(row.get("r", number + 1))
             rows[number] = {key: value for key, value in row.attrib.items() if key not in ("r", "spans")}
     return rows
