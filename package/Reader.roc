@@ -343,20 +343,39 @@ relationship_part = |source| {
 
 resolve_target : Str, Relationship -> Try(Str, Reader.ReadError)
 resolve_target = |source, rel| {
-	target = rel.target
-	invalid = InvalidPartTarget({ source, target })
-	if rel.mode != "Internal" or target.is_empty() or target.starts_with("//") or target.ends_with("/") or target.contains(":") or target.contains("#") or target.contains("?") or target.contains("\\") {
+	target = rel.target.trim()
+	invalid = InvalidPartTarget({ source, target: rel.target })
+	if rel.mode != "Internal" or target.is_empty() or target.starts_with("//") or target.contains("#") or target.contains("?") or target.contains("\\") {
+		return Err(invalid)
+	}
+	# A colon in the first segment of a relative reference indicates a URI
+	# scheme. Later segments, and segments of an absolute path, may use it.
+	first = match target.split_first("/") {
+		Ok({ before, .. }) => before
+		Err(_) => target
+	}
+	if first.contains(":") {
 		return Err(invalid)
 	}
 	path = if (target.starts_with("/")) target else "${split_name(source).directory}${target}"
+	components = path.drop_prefix("/").split_on("/")
+	# A final dot segment resolves to a directory, never to a part. Likewise,
+	# dropping empty components would let an invalid URI alias a real part.
+	last = components.last() ?? ""
+	if last == "." or last == ".." {
+		return Err(invalid)
+	}
 	var $segments = List.with_capacity(8)
-	for segment in path.split_on("/") {
+	for segment in components {
+		if segment.is_empty() {
+			return Err(invalid)
+		}
 		if segment == ".." {
 			if $segments.is_empty() {
 				return Err(invalid)
 			}
 			$segments = List.drop_last($segments, 1)
-		} else if !segment.is_empty() and segment != "." {
+		} else if segment != "." {
 			$segments = $segments.append(segment)
 		}
 	}
@@ -365,6 +384,17 @@ resolve_target = |source, rel| {
 	} else {
 		Ok(Str.join_with($segments, "/"))
 	}
+}
+
+## Relationship references resolve within the package and preserve URI path segments.
+expect {
+	source = "xl/workbook.xml"
+	target_for = |target| resolve_target(source, { kind: "", target, mode: "Internal" })
+	rejects = |target| target_for(target) == Err(InvalidPartTarget({ source, target }))
+	target_for(" worksheets/q:1.xml ") == Ok("xl/worksheets/q:1.xml")
+		and target_for("/q:1.xml") == Ok("q:1.xml")
+		and target_for("../sheets/./q.xml") == Ok("sheets/q.xml")
+		and ["http:q.xml", "//xl/q.xml", "sheets//q.xml", "sheets/.", "sheets/x/..", "../../q.xml"].all(rejects)
 }
 
 read_sheet : Str, Dict(Str, Relationship), Dict(Str, Zip.Entry), ElementData -> Try(Try(Reader.Sheet, [NotWorksheet]), Reader.ReadError)
