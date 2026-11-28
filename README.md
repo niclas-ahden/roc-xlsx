@@ -1,10 +1,8 @@
 # roc-xlsx
 
-Read, generate, and repackage XLSX spreadsheets in Roc.
+Read, save, and create XLSX spreadsheets in Roc, with one module: `Xlsx`.
 
-`Xlsx.create` takes headers and rows and returns the bytes of a minimal but valid XLSX file, ready to write to disk or serve on the fly. All cells are stored as inline strings.
-
-`Reader.open` reads workbook metadata from XLSX bytes. Read individual worksheets as sparse rows, or fold over their rows without collecting the sheet.
+`Xlsx.open` reads a workbook's sheet list and shared strings from XLSX bytes. Each sheet's rows are read lazily, one at a time, as typed cells. `workbook.to_bytes()` saves the workbook with every part of the original package intact. `Xlsx.create` takes headers and rows and returns the bytes of a minimal but valid XLSX file.
 
 View the API documentation at [https://niclas-ahden.github.io/roc-xlsx/](https://niclas-ahden.github.io/roc-xlsx/).
 
@@ -46,31 +44,47 @@ The writer preserves leading and trailing whitespace and line endings, including
 To use the reader from this checkout, set the `xlsx` dependency in your app to the relative path to `package/main.roc`.
 
 ```roc
-import xlsx.Reader
+import xlsx.Xlsx
 
-count_cells = |bytes| {
-    workbook = Reader.open(bytes)?
-    var $count = 0.U64
-    for sheet in workbook.sheets() {
-        $count = workbook.fold_rows(sheet, $count, |count, row| count + row.cells.len())?
+total_score = |bytes| {
+    workbook = Xlsx.open(bytes, {})?
+    sheet = workbook.sheet("Scores")?
+    var $total = 0.0
+    for result in sheet.rows() {
+        row = result?
+        for cell in row.cells {
+            match cell.value {
+                Number(number) => {
+                    $total = $total + number.to_f64()
+                }
+                _ => {}
+            }
+        }
     }
-    Ok($count)
+    Ok($total)
 }
 ```
 
-Rows and columns are one-based. Only rows and cells present in the worksheet XML are visited, so gaps remain sparse. The reader handles UTF-8 and BOM-marked UTF-16 XML, resolves shared and inline strings, reads typed values, and returns stored formulas and their cached results. Numbers retain their original decimal spelling. Dates stored as Excel serials are exposed as numbers with their style index and the workbook's date system. Explicit date cells carry their ISO text.
+`workbook.sheets()` lists the worksheets in workbook order, each with its `name()` and `visibility()`. `sheet.rows()` is an iterator, so a loop that stops early, after a header say, reads no further into the sheet; `sheet.read_rows()` collects them all. The reader keeps the input archive, the shared strings and one inflated worksheet in memory, and parses that worksheet's XML one row at a time.
 
-`workbook.read_rows(sheet)` collects a sheet into a list. The fold keeps the input archive, shared strings and one inflated worksheet in memory, then reads the XML one row at a time. `Reader.open_with(bytes, limits)` lets callers set bounds on inflation and XML parsing.
+Rows and columns are one-based, and only rows and cells present in the worksheet XML are visited, so gaps stay sparse. `Xlsx.cell_reference({ row, column })` gives a cell's A1 name. A cell's value is `Blank`, `Text`, `Number`, `Boolean`, `Error` or `IsoDate`; a formula cell's value is its stored result. An `Xlsx.Number` keeps the file's spelling (`to_str`) and converts to `F64` or, exactly, to `Dec` (`to_f64`, `to_dec`). Dates stored as Excel serials, as Excel stores them, are numbers with a style index and the workbook's `date_system()`. Formulas are tagged plain, shared, array or data-table, and each cell's style is an index into the workbook's cell formats.
 
-The reader reports `UnsupportedWorksheetMarkup` when it encounters `mc:AlternateContent` wrapping grid data at a worksheet, row, or cell boundary. Archive repackaging preserves the original markup.
+The reader handles UTF-8 and BOM-marked UTF-16 XML and Strict OOXML. It reports `UnsupportedWorksheetMarkup` when `mc:AlternateContent` wraps grid data at a worksheet, row, or cell boundary. `Xlsx.open(bytes, limits)` bounds the entry count, the inflated size of each kind of part, and XML depth, attributes and elements; pass `{}` for the defaults. Opening reports an `OpenError` and reading rows a `RowsError`, and a limit that is exceeded is `LimitExceeded` naming the limit.
 
-## Repackaging workbooks
+## Saving workbooks
 
-`Reader.archive(workbook)` returns the indexed package for round trips. Pass it to `Archive.repack` for a fresh ZIP containing the same XLSX parts, including styles and other workbook data outside the row model. Use `Archive.writer` and `Archive.next` to write each ZIP entry and the final directory directly to a sink. The repackager transfers the compressed payloads directly and rebuilds the ZIP headers.
+`workbook.to_bytes()` writes the workbook back out as a fresh ZIP with the same parts, each with its original name and compressed payload, so styles, charts and everything else outside the row model are kept. `workbook.chunks()` yields the same bytes one ZIP entry at a time, then the directory, for writing to a sink without holding the whole output. Opening checks that every entry can be copied, so saving cannot fail.
 
-```sh
-roc examples/repackage/main.roc input.xlsx output.xlsx
+```roc
+File.with_writer!(path, Truncate, {}, |file| {
+    for chunk in workbook.chunks() {
+        file.write_bytes!(chunk)?
+    }
+    Ok({})
+})
 ```
+
+See [examples/repackage](examples/repackage/main.roc) for a runnable program.
 
 ## Creating new workbooks
 

@@ -1,4 +1,23 @@
-## Read, write, and repackage XLSX spreadsheets.
+## Read, save and create XLSX spreadsheets.
+##
+## ```roc
+## workbook = Xlsx.open(bytes, {})?
+## sheet = workbook.sheet("Orders")?
+## for result in sheet.rows() {
+## 	row = result?
+## 	for cell in row.cells {
+## 		# cell.column, cell.value, cell.formula, cell.style
+## 	}
+## }
+##
+## saved = workbook.to_bytes()
+## created = Xlsx.create({ headers: ["Name", "Score"], rows: [["Alice", "95"]] })
+## ```
+##
+## Rows and columns are one-based, and only rows and cells present in the
+## file are read, so gaps stay sparse. Saving copies every part of the
+## original package unchanged, including the styles, charts and other
+## workbook data outside the row model.
 import parser.Xml
 import parser.XmlNs
 import xml.Document

@@ -12,12 +12,14 @@ The harness builds the Roc test driver once and creates all input and output
 files in a temporary directory.
 
 - The Python reader uses `zipfile` and `xml.etree.ElementTree` to project each
-  input workbook into `roc-xlsx-snapshot/1`. The Roc test driver projects the
+  input workbook into `roc-xlsx-snapshot/2`. The Roc test driver projects the
   same workbook through the public reader. The harness compares the date
-  system, sheet order, names, visibility, package paths, ordered sparse rows,
-  cell references, styles, typed values, formula text, and formula attributes.
-- The round-trip check verifies both the contiguous and chunked archive
-  writers. It compares the ZIP member sets and both the compressed and
+  system, sheet order, names, visibility, ordered sparse rows, cell
+  references, style indexes, typed values, and typed formulas. The Python
+  projection raises on a formula attribute or type outside the formula model
+  instead of dropping it. The driver also checks that iterating a sheet's rows,
+  collecting them, and looking the sheet up by name agree.
+- The round-trip check verifies both `to_bytes` and `chunks`. It compares the ZIP member sets and both the compressed and
   decompressed payload of every part, then parses the resulting workbook
   through the Roc reader again.
 - The LibreOffice check asks Calc to export a self-authored OpenDocument
@@ -32,8 +34,9 @@ The self-authored fixtures in [make_fixtures.py](make_fixtures.py) are
 regenerable with Python's standard library. They cover relationships with
 relocated and case-insensitive part targets, Strict OOXML, both UTF-16 byte orders, shared and rich text,
 escaped sheet names and cell text, explicitly typed dates, style IDs, sparse
-and inferred coordinates, empty rows and worksheets, formula caches and
-shared formulas, and an opaque binary part. The archive fixtures exercise ZIP
+and inferred coordinates, empty rows and worksheets, formula caches, shared,
+array and data-table formulas with calculation hints, and an opaque binary
+part. The archive fixtures exercise ZIP
 data descriptors and ZIP64 local headers. Generate and inspect a fixture
 with the following commands.
 

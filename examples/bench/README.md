@@ -1,8 +1,8 @@
 # Worksheet reader benchmark
 
 The benchmark opens a workbook once and scans its first worksheet repeatedly.
-Both modes report the row count, cell count, and sum of row numbers. The fold
-mode keeps only the running totals. The collect mode materializes a complete
+Both modes report the row count, cell count, and sum of row numbers. The
+iterate mode loops over `sheet.rows()` and keeps only the running totals. The collect mode materializes a complete
 worksheet in each scan and folds over it to compute the same totals. The
 open mode opens the same archive bytes on every iteration and reports the
 number of workbooks and sheets without scanning worksheet rows.
@@ -12,7 +12,7 @@ From the repository root, generate a workbook and build the optimized example.
 ```sh
 python3 examples/bench/make_fixture.py /tmp/xlsx-workload.xlsx --rows 50000
 roc build --opt=speed --debug --output=/tmp/xlsx-bench examples/bench/main.roc
-/tmp/xlsx-bench /tmp/xlsx-workload.xlsx fold 5
+/tmp/xlsx-bench /tmp/xlsx-workload.xlsx iterate 5
 /tmp/xlsx-bench /tmp/xlsx-workload.xlsx collect 5
 ```
 
@@ -27,7 +27,7 @@ is built with optimizations and debug symbols, and its local binary is signed
 to allow the sampler to attach.
 
 ```sh
-examples/bench/profile.sh /tmp/xlsx-fold-profile fold 50000 12 3
+examples/bench/profile.sh /tmp/xlsx-iterate-profile iterate 50000 12 3
 examples/bench/profile.sh /tmp/xlsx-collect-profile collect 50000 12 3
 ```
 
@@ -60,6 +60,20 @@ XML tokenization and ZIP CRC checking remained visible in the fold profile.
 The sampler reported peak physical footprints of 16.7M for fold and 53.1M
 for collect.
 
+## Row iterator
+
+Rows were first read with a fold, `fold_rows(workbook, sheet, init, step)`,
+which could not stop early. `sheet.rows()` replaced it with an iterator over
+a resumable XML walk. On Apple silicon with Roc 0.1.0-RC2, five runs of five
+scans of the 50,000-row fixture gave these median user times. Peak RSS was
+unchanged, at about 18 MB for iterate and 56 MB for collect. The wide
+fixture's times were unchanged.
+
+| Mode | Fold | Iterator |
+| --- | ---: | ---: |
+| Iterate (was fold) | 3.19 s | 3.35 s |
+| Collect | 2.78 s | 2.99 s |
+
 ## Writer memory
 
 Build the writer benchmark and measure a workbook with 50,000 data rows and
@@ -84,9 +98,9 @@ each in reverse order. Pass `--rows` to change the row count for any shape.
 ```sh
 python3 examples/bench/make_fixture.py /tmp/xlsx-wide.xlsx --shape wide
 python3 examples/bench/make_fixture.py /tmp/xlsx-shared.xlsx --shape shared
-/tmp/xlsx-bench /tmp/xlsx-wide.xlsx fold 1
+/tmp/xlsx-bench /tmp/xlsx-wide.xlsx iterate 1
 /tmp/xlsx-bench /tmp/xlsx-shared.xlsx open 10
-examples/bench/profile.sh /tmp/xlsx-wide-profile fold 256 12 3 wide
+examples/bench/profile.sh /tmp/xlsx-wide-profile iterate 256 12 3 wide
 examples/bench/profile.sh /tmp/xlsx-shared-profile open 250000 16 3 shared
 ```
 
