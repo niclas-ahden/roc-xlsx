@@ -20,7 +20,7 @@ main! = |args| {
 			return Err(Usage)
 		}
 	}
-	workbook = Xlsx.open(Path.read_bytes!(input)?)?
+	workbook = Xlsx.open(Path.read_bytes!(input)?, {})?
 	File.with_writer!(
 		output,
 		Truncate,

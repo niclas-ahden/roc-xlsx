@@ -9,9 +9,6 @@ import Coordinate
 
 Xlsx :: [].{
 
-	## A worksheet in workbook order. The path is its ZIP entry name.
-	Sheet : { name : Str, path : Str, visibility : [Visible, Hidden, VeryHidden] }
-
 	## A row explicitly present in the worksheet. Its number is one-based.
 	Row : { number : U32, cells : List(Cell) }
 
@@ -63,7 +60,6 @@ Xlsx :: [].{
 		DuplicateRelationship({ path : Str, id : Str }),
 		DuplicateRelationshipType({ path : Str, kind : Str }),
 		InvalidSheet({ path : Str, name : Str }),
-		UnknownSheet(Str),
 		InvalidRow({ path : Str, number : Str }),
 		InvalidCell({ path : Str, reference : Str, reason : [Reference, Style, Value, Type, SharedStringIndex] }),
 	]
@@ -88,19 +84,55 @@ Xlsx :: [].{
 	## An indexed archive. Worksheet parts are extracted only when requested.
 	Workbook :: {
 		archive : Archive,
-		worksheets : List(Sheet),
+		worksheets : List(SheetEntry),
 		strings : List(Str),
 		limits : Limits,
 		date_system : [Date1900, Date1904],
 	}.{
 
-		## The supported worksheets, in workbook order.
+		## The worksheets, in workbook order. Chartsheets, dialog sheets and
+		## macro sheets are not listed.
 		sheets : Workbook -> List(Sheet)
-		sheets = |workbook| workbook.worksheets
+		sheets = |workbook| workbook.worksheets.map_with_index(|entry, index| { workbook, index, entry })
+
+		## The worksheet with exactly this name. Excel itself compares sheet
+		## names without regard to case, but a workbook stores one spelling.
+		sheet : Workbook, Str -> Try(Sheet, [SheetNotFound(Str)])
+		sheet = |workbook, name| {
+			index = workbook.worksheets.find_first_index(|entry| entry.name == name) ? |_| SheetNotFound(name)
+			entry = workbook.worksheets.get(index) ? |_| SheetNotFound(name)
+			Ok({ workbook, index, entry })
+		}
 
 		## The workbook's epoch for serial dates.
 		date_system : Workbook -> [Date1900, Date1904]
 		date_system = |workbook| workbook.date_system
+
+		## Save the workbook as XLSX bytes. Every part keeps its name and its
+		## compressed payload; the ZIP headers and directory are written
+		## afresh. Opening checked that each entry can be copied, so saving
+		## cannot fail.
+		to_bytes : Workbook -> List(U8)
+		to_bytes = |workbook| Archive.to_bytes(workbook.archive)
+
+		## Save the workbook one ZIP entry at a time, then the directory.
+		## Writing each chunk in order gives the bytes of [Workbook.to_bytes]
+		## without holding the whole output in memory.
+		chunks : Workbook -> Iter(List(U8))
+		chunks = |workbook| Archive.chunks(workbook.archive)
+	}
+
+	## A worksheet of an opened [Workbook].
+	Sheet :: { workbook : Workbook, index : U64, entry : SheetEntry }.{
+
+		## The sheet's name as Excel shows it on its tab.
+		name : Sheet -> Str
+		name = |sheet| sheet.entry.name
+
+		## Whether Excel shows the sheet's tab. A very hidden sheet can be
+		## shown again only from VBA.
+		visibility : Sheet -> [Visible, Hidden, VeryHidden]
+		visibility = |sheet| sheet.entry.visibility
 
 		## Fold over explicit worksheet rows in file order. The ZIP reader
 		## inflates the selected entry once. The XML reader then handles one
@@ -110,12 +142,10 @@ Xlsx :: [].{
 		## Strings may share the sheet's inflated buffer. Call
 		## `Str.release_excess_capacity` on an individual string to keep it
 		## without retaining that buffer after the fold.
-		fold_rows : Workbook, Sheet, a, (a, Row -> a) -> Try(a, ReadError)
-		fold_rows = |workbook, sheet, initial, step| {
-			if !workbook.worksheets.any(|known| known.path == sheet.path) {
-				return Err(UnknownSheet(sheet.path))
-			}
-			part = read_part(workbook.archive, workbook.limits, sheet.path, MaxWorksheetBytes)?
+		fold_rows : Sheet, a, (a, Row -> a) -> Try(a, ReadError)
+		fold_rows = |sheet, initial, step| {
+			workbook = sheet.workbook
+			part = read_part(workbook.archive, workbook.limits, sheet.entry.part, MaxWorksheetBytes)?
 			finished = fold_elements(
 				part,
 				workbook.limits,
@@ -132,30 +162,19 @@ Xlsx :: [].{
 		}
 
 		## Collect the worksheet's sparse rows in file order.
-		read_rows : Workbook, Sheet -> Try(List(Row), ReadError)
-		read_rows = |workbook, sheet| workbook.fold_rows(sheet, [], |rows, row| List.append(rows, row))
-
-		## Save the workbook as XLSX bytes. Every part keeps its name and its
-		## compressed payload; the ZIP headers and directory are written
-		## afresh. Opening checked that each entry can be copied, so saving
-		## cannot fail.
-		to_bytes : Workbook -> List(U8)
-		to_bytes = |workbook| Archive.to_bytes(workbook.archive)
-
-		## Save the workbook one ZIP entry at a time, then the directory.
-		## Writing each chunk in order gives the bytes of [Workbook.to_bytes]
-		## without holding the whole output in memory.
-		chunks : Workbook -> Iter(List(U8))
-		chunks = |workbook| Archive.chunks(workbook.archive)
+		read_rows : Sheet -> Try(List(Row), ReadError)
+		read_rows = |sheet| sheet.fold_rows([], |rows, row| List.append(rows, row))
 	}
 
-	## Open workbook metadata with default limits.
-	open : List(U8) -> Try(Workbook, ReadError)
-	open = |bytes| Xlsx.open_with(bytes, {})
-
-	## Open workbook metadata and shared strings within the supplied limits.
-	open_with : List(U8), Limits -> Try(Workbook, ReadError)
-	open_with = |bytes, limits| {
+	## Open a workbook: its sheet list, date system and shared strings.
+	## Worksheets are read only when their rows are. Pass `{}` for the
+	## default [Limits], or set the ones to change.
+	##
+	## ```roc
+	## workbook = Xlsx.open(bytes, { max_worksheet_bytes: 64 * 1_048_576 })?
+	## ```
+	open : List(U8), Limits -> Try(Workbook, ReadError)
+	open = |bytes, limits| {
 		source = Archive.open(bytes, limits.max_entries) ? |error| open_error(error, limits)
 		root = read_part(source, limits, "_rels/.rels", MaxMetadataBytes)?
 		root_relationships = read_relationships(root, limits)?
@@ -250,6 +269,9 @@ Xlsx :: [].{
 		Archive.create(entries)
 	}
 }
+
+# A worksheet listed by the workbook, with the name of its part.
+SheetEntry : { name : Str, part : Str, visibility : [Visible, Hidden, VeryHidden] }
 
 Part : { path : Str, text : Str }
 
@@ -471,7 +493,7 @@ expect {
 		and ["http:q.xml", "//xl/q.xml", "sheets//q.xml", "sheets/.", "sheets/x/..", "../../q.xml"].all(rejects)
 }
 
-read_sheet : Str, Dict(Str, Relationship), Archive, ElementData -> Try(Try(Xlsx.Sheet, [NotWorksheet]), Xlsx.ReadError)
+read_sheet : Str, Dict(Str, Relationship), Archive, ElementData -> Try(Try(SheetEntry, [NotWorksheet]), Xlsx.ReadError)
 read_sheet = |path, relationships, source, element| {
 	name = attribute(element.attributes, "name") ? |_| InvalidSheet({ path, name: "" })
 	rel_attr = element.attributes.find_first(|item| item.name.local == "id" and (item.name.namespace == Uri(office_rel_ns) or item.name.namespace == Uri(strict_office_rel_ns))) ? |_| InvalidSheet({ path, name })
@@ -487,7 +509,7 @@ read_sheet = |path, relationships, source, element| {
 		"veryHidden" => VeryHidden
 		_ => return Err(InvalidSheet({ path, name }))
 	}
-	Ok(Ok({ name: decode_xstring(name), path: part, visibility }))
+	Ok(Ok({ name: decode_xstring(name), part, visibility }))
 }
 
 # Match a path from the document root, handing only each selected subtree to
@@ -993,9 +1015,12 @@ test_worksheet = |body, limits| {
 		{ path: "custom/_rels/book.xml.rels", content: "<Relationships xmlns='${relationships}'><Relationship Id='r2' Type='${office}/worksheet' Target='../separate/./data.xml'/></Relationships>".to_utf8() },
 		{ path: "separate/data.xml", content: "<s:worksheet xmlns:s='${namespace}'>${body}</s:worksheet>".to_utf8() },
 	]
-	workbook = Xlsx.open_with(Archive.create(parts), limits)?
-	sheet = workbook.sheets().first() ? |_| UnknownSheet("")
-	workbook.read_rows(sheet)
+	workbook = Xlsx.open(Archive.create(parts), limits)?
+	when_found = workbook.sheet("Data")
+	match when_found {
+		Ok(sheet) => sheet.read_rows()
+		Err(_) => Err(MissingWorkbook)
+	}
 }
 
 ## Sparse references, typed values, formula caches and rich text are read in file order.
@@ -1579,9 +1604,8 @@ expect {
 
 # A created workbook reads back, and saving it keeps every cell
 expect {
-	created = Xlsx.open(Xlsx.create({ headers: ["Name", "Count"], rows: [["élan", "10"]] }))?
-	saved = Xlsx.open(created.to_bytes())?
-	sheet = created.sheets().first()?
-	rows = created.read_rows(sheet)?
-	rows == saved.read_rows(saved.sheets().first()?)? and rows.len() == 2
+	created = Xlsx.open(Xlsx.create({ headers: ["Name", "Count"], rows: [["élan", "10"]] }), {})?
+	saved = Xlsx.open(created.to_bytes(), {})?
+	rows = created.sheet("Sheet1")?.read_rows()?
+	rows == saved.sheet("Sheet1")?.read_rows()? and rows.len() == 2 and saved.sheet("sheet1").is_err()
 }

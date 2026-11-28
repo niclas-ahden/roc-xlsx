@@ -51,7 +51,7 @@ bench_open! = |bytes, iterations| {
 	var $sheets = 0.U64
 	var $completed = 0.U32
 	while $completed < iterations {
-		workbook = Xlsx.open(bytes)?
+		workbook = Xlsx.open(bytes, {})?
 		$sheets = $sheets + workbook.sheets().len()
 		$completed = $completed + 1
 	}
@@ -59,15 +59,15 @@ bench_open! = |bytes, iterations| {
 }
 
 bench_scan! = |bytes, iterations, mode| {
-	workbook = Xlsx.open(bytes)?
-	sheet = workbook.sheets().get(0) ? |_| NoSheets
+	workbook = Xlsx.open(bytes, {})?
+	sheet = workbook.sheets().first() ? |_| NoSheets
 	var $completed = 0
 	var $counts = empty_counts
 
 	while $completed < iterations {
 		counts = match mode {
-			Fold => workbook.fold_rows(sheet, empty_counts, count_row)?
-			Collect => workbook.read_rows(sheet)?.fold(empty_counts, count_row)
+			Fold => sheet.fold_rows(empty_counts, count_row)?
+			Collect => sheet.read_rows()?.fold(empty_counts, count_row)
 		}
 		$counts = {
 			rows: $counts.rows + counts.rows,

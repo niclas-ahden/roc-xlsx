@@ -1,4 +1,4 @@
-"""Produce the roc-xlsx-snapshot/1 projection with Python ZIP and ElementTree.
+"""Produce the roc-xlsx-snapshot/2 projection with Python ZIP and ElementTree.
 
 The projection includes worksheets in workbook order, sparse rows and cells,
 typed values including cached results, and formula text and attributes. Numeric
@@ -16,7 +16,7 @@ from zipfile import ZipFile
 
 from make_fixtures import OFFICE, PACKAGE, SHEET, STRICT_OFFICE, STRICT_SHEET
 
-VERSION = "roc-xlsx-snapshot/1"
+VERSION = "roc-xlsx-snapshot/2"
 ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 RELATIONSHIP = f"{{{PACKAGE}}}Relationship"
 ESCAPE = re.compile(r"_x([0-9a-fA-F]{4})_")
@@ -155,7 +155,7 @@ def snapshot(path):
             part = parts[part.translate(ASCII_LOWER)]
             worksheet, sheet_ns = xml(archive, part, "worksheet")
             sheets.append({
-                "name": decode_text(sheet.attrib["name"]), "path": part, "visibility": sheet.get("state", "visible"),
+                "name": decode_text(sheet.attrib["name"]), "visibility": sheet.get("state", "visible"),
                 "rows": list(rows(worksheet, shared, sheet_ns)),
             })
     return {"version": VERSION, "date_system": "1904" if use_1904 else "1900", "sheets": sheets}

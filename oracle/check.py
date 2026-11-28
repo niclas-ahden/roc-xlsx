@@ -80,9 +80,9 @@ def roc_snapshot(driver, workbook):
     rows = cells = cell = None
     for line in lines:
         match line.split("\t"):
-            case ["S", name, path, visibility]:
+            case ["S", name, visibility]:
                 rows = []
-                sheets.append({"name": utf8(name), "path": utf8(path), "visibility": visibility, "rows": rows})
+                sheets.append({"name": utf8(name), "visibility": visibility, "rows": rows})
                 cells = cell = None
             case ["R", number] if rows is not None:
                 cells = []

@@ -27,11 +27,11 @@ main! = |args| {
 			output = Path.from_os_str(to)
 			match OsStr.to_str_try(command) {
 				Ok("repack") => {
-					book = Xlsx.open(Path.read_bytes!(input)?)?
+					book = Xlsx.open(Path.read_bytes!(input)?, {})?
 					Path.write_bytes!(output, book.to_bytes())
 				}
 				Ok("repack-stream") => {
-					book = Xlsx.open(Path.read_bytes!(input)?)?
+					book = Xlsx.open(Path.read_bytes!(input)?, {})?
 					File.with_writer!(
 						output,
 						Truncate,
@@ -52,23 +52,27 @@ main! = |args| {
 }
 
 snapshot! = |input| {
-	book = Xlsx.open(Path.read_bytes!(input)?)?
-	Stdout.line!("roc-xlsx-snapshot/1")?
+	book = Xlsx.open(Path.read_bytes!(input)?, {})?
+	Stdout.line!("roc-xlsx-snapshot/2")?
 	epoch = match book.date_system() {
 		Date1900 => "1900"
 		Date1904 => "1904"
 	}
 	Stdout.line!(str_line(["D", epoch]))?
 	for sheet in book.sheets() {
-		visibility = match sheet.visibility {
+		visibility = match sheet.visibility() {
 			Visible => "visible"
 			Hidden => "hidden"
 			VeryHidden => "veryHidden"
 		}
-		Stdout.line!(str_line(["S", hex(sheet.name), hex(sheet.path), visibility]))?
-		rows = book.fold_rows(sheet, List.with_capacity(0), |acc, row| acc.append(row))?
-		if rows != book.read_rows(sheet)? {
+		Stdout.line!(str_line(["S", hex(sheet.name()), visibility]))?
+		rows = sheet.fold_rows(List.with_capacity(0), |acc, row| acc.append(row))?
+		if rows != sheet.read_rows()? {
 			return Err(RowAPIDisagreement)
+		}
+		# Sheet names are unique, so a lookup by name finds the same rows.
+		if rows != book.sheet(sheet.name())?.read_rows()? {
+			return Err(SheetLookupDisagreement)
 		}
 		for row in rows {
 			Stdout.line!(str_line(["R", row.number.to_str()]))?
