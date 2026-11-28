@@ -2331,6 +2331,17 @@ the XML subtree reader. The shared-string open sample showed
 336 of 1,518 samples at ZIP's CRC32 check and 306 at the namespaced XML
 fold. The generated workbook passed an independent ZIP CRC check.
 
+On the published build after the worksheet-index and boolean-cache
+changes, the XML subtree builder accounted for 287 of 1,521 direct
+samples on wide iteration and 227 of 1,519 on mixed iteration. Its
+hot instructions handled list ownership and parser state. Direct
+samples in the inlined XLSX row and cell decoder were 77 and 44,
+respectively. The runs read 5,242,880 wide cells and 3,500,000 mixed
+cells. In the shared-string open profile, the lexical source scanner,
+ZIP CRC loop, and namespace adapter accounted for 355, 348, and 279
+of 1,521 direct samples. The XLSX shared-string callback accounted for
+121 samples. All three drivers completed with the expected counts.
+
 In five matched trials of 32 sheets with 12,500 data rows, published roc-zip
 RC5 took 1.025 s median CPU and published RC6 took 1.024 s. Wide iteration
 and shared-string open changed by less than 1%. RC6 updates DEFLATE to RC2
