@@ -616,6 +616,17 @@ passed independent CRC checks. The two-second edited ZIP64 profiles
 showed 120 direct samples in the write syscall before batching and 54
 with the 64 KiB batch. The two profiles wrote identical archives.
 
+The repackaging example uses 16 KiB batches and passes larger chunks
+through directly. Six matched release-build runs of the example used
+2.6% less CPU for many entries, 4.7% less for long names, and 3.0% less
+for ZIP64. The mixed and opaque-payload controls stayed within 1.3%.
+Repeated edited saves with the same batch size used 4.6–7.7% less CPU
+on the many-entry and ZIP64 fixtures. Every paired output matched byte
+for byte and passed CRC checks. The 16 KiB edited ZIP64 profile had 61
+direct write-syscall samples of 1,517, compared with 120 of 1,511 in
+the per-chunk control. Repackaging a mixed workbook in place also
+matched the control bytes and passed CRC checks.
+
 To measure a partial traversal that stops after 4,096 chunks, use the
 same fixture and build the prefix benchmark with the release flags.
 
