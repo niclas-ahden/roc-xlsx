@@ -601,6 +601,21 @@ cmp /tmp/xlsx-many-parts-output.xlsx /tmp/xlsx-many-parts-streamed.xlsx
 the first chunk of each pass. `save-chunks` writes one archive to disk
 through a buffered file writer.
 
+The published basic-cli writer has an 8 KiB host buffer. Each chunk
+still calls into the host and checks the file handle. In an edited ZIP64
+profile, hosted writes, open, truncate, and close accounted for about
+300 of 1,511 main-thread samples. ZIP hashing and record generation
+accounted for about 529.
+
+Batching small chunks at 16 KiB used 2.0–7.1% less CPU on streamed
+many-entry, long-name, and ZIP64 saves. Mixed and 96 MiB opaque-payload
+saves stayed within 1%. Batching at 64 KiB used 7.8–9.3% less CPU on
+repeated edited many-entry and ZIP64 saves. The mixed single save used
+4.8% more CPU at that size. All saved outputs matched byte for byte and
+passed independent CRC checks. The two-second edited ZIP64 profiles
+showed 120 direct samples in the write syscall before batching and 54
+with the 64 KiB batch. The two profiles wrote identical archives.
+
 To measure a partial traversal that stops after 4,096 chunks, use the
 same fixture and build the prefix benchmark with the release flags.
 
@@ -1153,6 +1168,10 @@ Storing edit positions at mutation time separately used 6.8–8.6% less
 CPU for edited traversal, including the worksheet-last control. Streamed
 saves used 2.4–4.0% less CPU. The first 4,096 unedited chunks used 4.6%
 more CPU. This trial stayed local.
+
+Boxing the edit plan reduced CPU by 2.0% for the first 4,096 unedited
+chunks and increased edited traversal CPU by 7.0–7.5%. The boxed trial
+passed all 129 package tests and stayed local.
 
 On top of the published ZIP source directly, the four-appends local
 header used 2.4–2.9% less CPU on full traversal, 3.9–4.2% less for the
