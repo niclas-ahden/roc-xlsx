@@ -6,9 +6,8 @@ import zip.Zip
 
 Archive :: {
 	bytes : List(U8),
-	copies : List(Zip.Compressed),
 	entries : List(Zip.Entry),
-	index : Dict(Str, U64),
+	index : Dict(PartKey, U64),
 	replaced : Dict(Str, List(U8)),
 	removed : Set(Str),
 }.{
@@ -44,7 +43,6 @@ Archive :: {
 			return Err(TooManyEntries)
 		}
 		var $index = Dict.with_capacity(entries.len())
-		var $copies = List.with_capacity(entries.len())
 		for entry in entries {
 			# These are the only checks the ZIP writer makes on a copied entry.
 			# The directory reader already rejects names that are equal bytes.
@@ -55,16 +53,22 @@ Archive :: {
 				return Err(InvalidArchive(EntryNameTooLong(entry.path)))
 			}
 			key = Archive.ascii_lowercase(entry.path)
-			if $index.contains(key) {
+			position = $index.len()
+			$index = $index.insert(PartKey.(key), position)
+			# Replacing a key leaves the size unchanged.
+			if $index.len() == position {
 				return Err(DuplicatePart(entry.path))
 			}
-			$index = $index.insert(key, $copies.len())
-			$copies = $copies.append(Zip.compressed(bytes, entry) ? |error| InvalidArchive(problem(error)))
+			# Zip.entries already checked the compressed data range. Copying a
+			# stored entry additionally requires both declared sizes to agree.
+			if entry.compressed_size != entry.uncompressed_size and entry.method == Stored {
+				return Err(InvalidArchive(SizeMismatch(entry.path)))
+			}
 		}
-		if !$index.contains("[content_types].xml") {
+		if !$index.contains(PartKey.("[content_types].xml")) {
 			return Err(MissingPart("[Content_Types].xml"))
 		}
-		Ok({ bytes, copies: $copies, entries, index: $index, replaced: Dict.empty(), removed: Set.empty() })
+		Ok({ bytes, entries, index: $index, replaced: Dict.empty(), removed: Set.empty() })
 	}
 
 	## The stored name of the part `name` resolves to under OPC's ASCII
@@ -99,7 +103,7 @@ Archive :: {
 	chunks = |source|
 		Iter.custom(
 			Writing({ at: 0, output: Zip.writer({}) }),
-			Ok(source.copies.len() - source.removed.len() + 1),
+			Ok(source.entries.len() - source.removed.len() + 1),
 			|state|
 				match state {
 					Writing({ at, output }) => {
@@ -108,17 +112,13 @@ Archive :: {
 						while !source.removed.is_empty() and $at < source.entries.len() and source.removed.contains(key_at(source, $at)) {
 							$at = $at + 1
 						}
-						match (source.copies.get($at), source.entries.get($at)) {
-							(Ok(stored), Ok(entry)) => {
-								item =
-									if source.replaced.is_empty() {
-										Copied(stored)
-									} else {
-										match source.replaced.get(Archive.ascii_lowercase(entry.path)) {
-											Ok(content) => Content({ path: entry.path, content })
-											Err(_) => Copied(stored)
-										}
-									}
+						match source.entries.get($at) {
+							Ok(entry) => {
+								replaced = if (source.replaced.is_empty()) Err(Missing) else source.replaced.get(Archive.ascii_lowercase(entry.path))
+								item = match replaced {
+									Ok(content) => Content({ path: entry.path, content })
+									Err(_) => Copied(Zip.compressed(source.bytes, entry) ?? crash "roc-xlsx bug: Archive.open checked the entry's compressed data")
+								}
 								match Zip.add(output, item) {
 									Ok(added) => Ok((added.chunk, Writing({ at: $at + 1, output: added.writer })))
 									Err(_) => crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to write one"
@@ -136,7 +136,7 @@ Archive :: {
 	replace : Archive, Str, List(U8) -> Archive
 	replace = |archive, name, content| {
 		key = Archive.ascii_lowercase(name)
-		if archive.index.contains(key) and !archive.removed.contains(key) {
+		if archive.index.contains(PartKey.(key)) and !archive.removed.contains(key) {
 			{ ..archive, replaced: archive.replaced.insert(key, content) }
 		} else {
 			archive
@@ -147,7 +147,7 @@ Archive :: {
 	remove : Archive, Str -> Archive
 	remove = |archive, name| {
 		key = Archive.ascii_lowercase(name)
-		if archive.index.contains(key) {
+		if archive.index.contains(PartKey.(key)) {
 			{ ..archive, removed: archive.removed.insert(key), replaced: archive.replaced.remove(key) }
 		} else {
 			archive
@@ -156,7 +156,56 @@ Archive :: {
 
 	## The chunks of [Archive.chunks] as one byte list.
 	to_bytes : Archive -> List(U8)
-	to_bytes = |source| Iter.fold(Archive.chunks(source), List.with_capacity(source.bytes.len()), List.concat)
+	to_bytes = |source| {
+		var $out = List.with_capacity(source.bytes.len())
+		if source.replaced.is_empty() and source.removed.is_empty() {
+			return Iter.fold(Archive.chunks(source), $out, List.concat)
+		}
+		# Most edits change only the sheet and workbook. Resolve a few
+		# changes once, then only compare the next original ZIP position.
+		changes = bulk_changes(source.index, source.replaced, source.removed)
+		use_positions = !changes.is_empty()
+		no_position = source.entries.len()
+		var $change_at = 0.U64
+		var $next_position = changes.first().map_ok(|item| item.at) ?? no_position
+		# Keep ownership of the growing central directory across edited entries.
+		var $writer = Zip.writer({})
+		var $at = 0.U64
+		for entry in source.entries {
+			var $change = Unchanged
+			if use_positions {
+				if $at == $next_position {
+					$change = (changes.get($change_at) ?? crash "roc-xlsx bug: missing bulk change").change
+					$change_at = $change_at + 1
+					$next_position = changes.get($change_at).map_ok(|item| item.at) ?? no_position
+				}
+			} else {
+				key = Archive.ascii_lowercase(entry.path)
+				if source.removed.contains(key) {
+					$change = Removed
+				} else {
+					$change = match source.replaced.get(key) {
+						Ok(content) => Replacement(content)
+						Err(_) => Unchanged
+					}
+				}
+			}
+			$at = $at + 1
+			match $change {
+				Removed => {}
+				change => {
+					item = match change {
+						Replacement(content) => Content({ path: entry.path, content })
+						_ => Copied(Zip.compressed(source.bytes, entry) ?? crash "roc-xlsx bug: Archive.open checked the entry's compressed data")
+					}
+					added = Zip.add($writer, item) ?? crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to write one"
+					$writer = added.writer
+					$out = $out.concat(added.chunk)
+				}
+			}
+		}
+		$out.concat(Zip.finish($writer))
+	}
 
 	## A new archive of the given parts, each deflated. The writer passes
 	## only constant, distinct, non-empty names.
@@ -166,6 +215,20 @@ Archive :: {
 			Ok(archive) => archive
 			Err(_) => crash "roc-xlsx bug: the archive paths are constants, yet roc-zip refused one"
 		}
+
+	## Render and compress each new part before advancing to the next one.
+	## The names have already been checked, so only rendering can fail.
+	create_streamed : Iter(Try({ path : Str, content : List(U8) }, err)) -> Try(List(U8), err)
+	create_streamed = |parts| {
+		var $writer = Zip.writer({ compression: Balanced })
+		var $out = []
+		for part in parts {
+			written = Zip.add($writer, Content(part?)) ?? crash "roc-xlsx bug: the archive paths are constants, yet roc-zip refused one"
+			$writer = written.writer
+			$out = $out.concat(written.chunk)
+		}
+		Ok($out.concat(Zip.finish($writer)))
+	}
 
 	## Fold ASCII letters to lowercase, as OPC compares part names and
 	## Excel compares sheet names.
@@ -180,6 +243,42 @@ Archive :: {
 	}
 }
 
+# Keep the normalized path as the key. Feed common short path lengths to the
+# hasher in fixed-width pieces while preserving full string equality.
+PartKey :: Str.{
+	is_eq : PartKey, PartKey -> Bool
+	is_eq = |PartKey.(left), PartKey.(right)| left == right
+
+	to_hash : PartKey, Hasher -> Hasher
+	to_hash = |PartKey.(path), hasher| {
+		length = path.count_utf8_bytes()
+		if length < 16 or length > 23 {
+			return path.to_hash(hasher)
+		}
+		bytes = path.to_utf8()
+		first = U128.from_le_bytes(bytes, 0) ?? crash "roc-xlsx bug: short path prefix out of bounds"
+		last = U64.from_le_bytes(bytes, length - 8) ?? crash "roc-xlsx bug: short path suffix out of bounds"
+		# The first suffix byte is already in the prefix. Store the length there.
+		suffix = last.bitwise_and(0xFFFF_FFFF_FFFF_FF00).bitwise_or(length)
+		hasher.write_u128(first).write_u64(suffix)
+	}
+}
+
+# Keep the preparation bounded. Larger sets already have hashed lookups.
+BulkChange : [Replacement(List(U8)), Removed, Unchanged]
+
+bulk_changes : Dict(PartKey, U64), Dict(Str, List(U8)), Set(Str) -> List({ at : U64, change : BulkChange })
+bulk_changes = |index, replaced, removed| {
+	count = replaced.len() + removed.len()
+	if count > 8 {
+		return []
+	}
+	replacements = replaced.to_list().keep_oks(|(key, content)| index.get(PartKey.(key)).map_ok(|at| { at, change: Replacement(content) }))
+	removals = removed.to_list().keep_oks(|key| index.get(PartKey.(key)).map_ok(|at| { at, change: Removed }))
+	changes = replacements.concat(removals)
+	if (changes.len() == count) changes.sort_by(|item| item.at) else []
+}
+
 lookup : Archive, Str -> Try(Zip.Entry, [MissingPart(Str)])
 lookup = |archive, name| {
 	missing = MissingPart(name)
@@ -187,7 +286,7 @@ lookup = |archive, name| {
 	if archive.removed.contains(key) {
 		return Err(missing)
 	}
-	at = archive.index.get(key) ? |_| missing
+	at = archive.index.get(PartKey.(key)) ? |_| missing
 	archive.entries.get(at).map_err(|_| missing)
 }
 
@@ -241,6 +340,27 @@ expect {
 		and Archive.open(archive, 2).map_ok(|_| {}) == Err(TooManyEntries)
 }
 
+## Copy validation rejects inconsistent stored sizes after the ZIP directory
+## and OPC duplicate checks, even for parts that are never extracted.
+expect {
+	parts = [{ path: "[Content_Types].xml", content: [] }, { path: "A.bin", content: [1] }]
+	bytes = Zip.create(parts, None)?
+	# The last central record has a 46-byte header and a 5-byte name,
+	# immediately before the 22-byte end record. Sizes start at 20 and 24.
+	last_central = bytes.len() - 22 - 46 - 5
+	bad_size = bytes.set(last_central + 24, 2)?
+	bad_range = bad_size.set(last_central + 23, 64)?
+	bad_local = bad_size.set(0, 0)?
+	duplicate = Zip.create(parts.append({ path: "a.bin", content: [1] }), None)?
+	bad_duplicate = duplicate.set(duplicate.len() - 22 - 46 - 5 + 24, 2)?
+	Archive.open(bytes, 8).is_ok()
+		and Archive.open(bad_size, 8).map_ok(|_| {}) == Err(InvalidArchive(SizeMismatch("A.bin")))
+		and Archive.open(bad_size, 1).map_ok(|_| {}) == Err(TooManyEntries)
+		and Archive.open(bad_range, 1).map_ok(|_| {}) == Err(InvalidArchive(Truncated))
+		and Archive.open(bad_local, 8).map_ok(|_| {}) == Err(InvalidArchive(NotZip))
+		and Archive.open(bad_duplicate, 8).map_ok(|_| {}) == Err(DuplicatePart("a.bin"))
+}
+
 ## Replaced parts are written afresh in place and removed parts are left out.
 expect {
 	parts = [{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() }, { path: "a.xml", content: [1] }, { path: "b.xml", content: [2] }]
@@ -258,4 +378,70 @@ expect {
 	archive = Archive.open(Archive.create([{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() }]), 8)?
 	archive.extract("[content_types].xml", 7) == Err(TooLarge({ part: "[Content_Types].xml" }))
 		and archive.extract("[content_types].xml", 8).map_ok(|found| found.part) == Ok("[Content_Types].xml")
+}
+
+## Bulk and streamed writes preserve replacement order and skipped entries.
+expect {
+	parts = [
+		{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() },
+		{ path: "A.XML", content: [1] },
+		{ path: "B.xml", content: [2] },
+		{ path: "C.xml", content: [3] },
+	]
+	archive = Archive.open(Archive.create(parts), 8)?
+	edited = archive.replace("a.xml", [4]).remove("A.XML").replace("a.xml", [5]).remove("A.xml").replace("b.XML", [6, 7])
+	whole = edited.to_bytes()
+	streamed = edited.chunks().fold(List.with_capacity(whole.len()), List.concat)
+	extracted = Zip.extract(whole)?
+	whole == streamed
+		and extracted == [{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() }, { path: "B.xml", content: [6, 7] }, { path: "C.xml", content: [3] }]
+		and edited.extract("b.XML", 1) == Err(TooLarge({ part: "B.xml" }))
+		and edited.extract("a.xml", 8) == Err(MissingPart("a.xml"))
+		and archive.extract("A.xml", 8) == Ok({ part: "A.XML", content: [1] })
+}
+
+## Resolve changes in the original directory order, including replacement
+## overwritten by a second edit and removal between replaced entries.
+expect {
+	parts = [
+		{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() },
+		{ path: "A.XML", content: [1] },
+		{ path: "Opaques/Unchanged.bin", content: [2] },
+		{ path: "Removed.bin", content: [3] },
+		{ path: "B.xml", content: [4] },
+	]
+	archive = Archive.open(Archive.create(parts), 8)?
+	edited = archive.replace("b.XML", [7]).replace("a.xml", [9]).replace("B.xml", [8]).remove("removed.bin").replace("Removed.bin", [5])
+	twice = archive.replace("b.XML", [7]).replace("a.xml", [9])
+	whole = edited.to_bytes()
+	expected = [parts.first()?, { path: "A.XML", content: [9] }, { path: "Opaques/Unchanged.bin", content: [2] }, { path: "B.xml", content: [8] }]
+	Zip.extract(whole) == Ok(expected)
+		and whole == edited.chunks().fold(List.with_capacity(whole.len()), List.concat)
+		and twice.to_bytes() == twice.chunks().fold([], List.concat)
+}
+
+## Larger edit sets retain the original bulk lookup and streaming bytes.
+expect {
+	parts = [{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() }].concat(
+		List.repeat({}, 12).map_with_index(|_, index| { path: "Part".concat(index.to_str()).concat(".bin"), content: [1] }),
+	)
+	archive = Archive.open(Archive.create(parts), 20)?
+	edited = parts.drop_first(1).fold(archive, |state, part| state.replace(part.path, [2]))
+	edited.to_bytes() == edited.chunks().fold([], List.concat)
+		and Zip.extract(edited.to_bytes()) == Ok([parts.first()?].concat(parts.drop_first(1).map(|part| { ..part, content: [2] })))
+}
+
+## Path lookups preserve their spelling through every short hash length.
+expect {
+	parts = List.repeat({}, 10).map_with_index(
+		|_, at| { path: "A".concat(Str.from_utf8_lossy(List.repeat('p', 14 + at))), content: [at.to_u8_wrap()] },
+	)
+	types = { path: "[Content_Types].xml", content: [] }
+	zipped = Zip.create([types].concat(parts), None)?
+	opened = Archive.open(zipped, 20)?
+	original = parts.get(6)?
+	alias = { ..original, path: Archive.ascii_lowercase(original.path) }
+	duplicate = Zip.create([types].concat(parts).append(alias), None)?
+	parts.all(|part| opened.extract(Archive.ascii_lowercase(part.path), 1) == Ok({ part: part.path, content: part.content }))
+		and Archive.open(duplicate, 20).map_ok(|_| {}) == Err(DuplicatePart(alias.path))
 }
