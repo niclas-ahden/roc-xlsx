@@ -318,9 +318,10 @@ Xlsx :: [].{
 		## }
 		## ```
 		##
-		## A data-bearing position containing AlternateContent returns
-		## UnsupportedWorksheetMarkup because this reader does not select
-		## branches. Strings may share the sheet's inflated buffer. Call
+		## Rows, cells and values inside markup-compatibility AlternateContent
+		## are read from its Fallback, as ECMA-376 Part 3 directs a consumer
+		## that understands none of its Choices' extensions; AlternateContent
+		## around the grid itself is UnsupportedWorksheetMarkup. Strings may share the sheet's inflated buffer. Call
 		## `Str.release_excess_capacity` on an individual string to keep it
 		## without retaining that buffer.
 		rows : Sheet -> Iter(Try(Row, RowsError))

@@ -72,7 +72,7 @@ Rows and columns are one-based, and only rows and cells present in the worksheet
 - Formulas are `Formula`, `SharedFormula` (the `Source` of a group or a `Member`), `ArrayFormula` or `DataTableFormula`, or `Constant` for none.
 - A cell's `style` gives its index into the workbook's cell formats and its `number_format()`.
 
-The reader enforces what ECMA-376 requires of a worksheet: rows, and the cells of each row, in increasing order within Excel's grid, style indexes that name a cell format, typed values in their lexical spaces, and unique sheet names. It handles UTF-8 and BOM-marked UTF-16 XML and Strict OOXML. It reports `UnsupportedWorksheetMarkup` when `mc:AlternateContent` wraps grid data at a worksheet, row, or cell boundary.
+The reader enforces what ECMA-376 requires of a worksheet: rows, and the cells of each row, in increasing order within Excel's grid, style indexes that name a cell format, typed values in their lexical spaces, and unique sheet names. It handles UTF-8 and BOM-marked UTF-16 XML and Strict OOXML. Where producers wrap cell formats, rows, cells or values in `mc:AlternateContent`, it reads the Fallback, as ECMA-376 Part 3 directs a consumer that understands none of a Choice's extensions; alternate content around the grid itself is `UnsupportedWorksheetMarkup`. A sheet with an empty relationship id, as Excel writes for a macro module sheet, is not a worksheet.
 
 `Xlsx.open(bytes, limits)` bounds the entry count, the inflated size of each kind of part, and XML depth, attributes and elements; pass `{}` for the defaults. Opening reports an `OpenError` and reading rows a `RowsError`, and a limit that is exceeded is `LimitExceeded` naming the limit.
 

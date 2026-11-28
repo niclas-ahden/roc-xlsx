@@ -62,7 +62,10 @@ escaped sheet names and cell text, explicitly typed dates, custom and
 built-in number formats with date-time and look-alike codes, serial dates in
 both date systems at their range and rounding boundaries, style IDs, sparse
 and inferred coordinates, empty rows and worksheets, formula caches, shared,
-array and data-table formulas with calculation hints, a calculation chain,
+array and data-table formulas with calculation hints, markup-compatibility
+alternate content around cell formats, rows, cells and values, a sheet with
+an empty relationship id, escaped formula text and error codes, a
+calculation chain,
 column widths, merged cells, a dimension and row heights around the grid, an
 existing `calcPr`, and an opaque binary part. The archive fixtures exercise ZIP
 data descriptors and ZIP64 local headers. Generate and inspect a fixture

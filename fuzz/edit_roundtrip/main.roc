@@ -386,7 +386,7 @@ check_outside_rows! = || {
 		crash "with_rows requested ${stats.requested_bytes.to_str()} bytes for a ${worksheet_bytes.to_str()}-byte worksheet, more than its linear ceiling"
 	}
 	match edited {
-		Ok(result) => if sheet_rows(result, "Data") != rows crash "an edit of a merged sheet changed its rows" else {}
+		Ok(result) => if (sheet_rows(result, "Data") != rows) crash "an edit of a merged sheet changed its rows" else {}
 		Err(error) => crash "an edit of a merged sheet failed: ${Str.inspect(error)}"
 	}
 	Fuzz.mark!("with_rows kept its cost linear outside the rows")
@@ -899,21 +899,21 @@ expect pad(7, 4) == "0007" and pad(12_345, 4) == "12345"
 ## The documented rules, each in its place in the order.
 expect
 	name_problem("")
-	== Err(Empty)
-	and name_problem(Str.repeat("😀", 16)) == Err(TooLong)
-	and name_problem("'a:b'") == Err(ForbiddenCharacter(":"))
-	and name_problem("a\u(85)b") == Err(ForbiddenCharacter("\u(85)"))
-	and name_problem("'History") == Err(EdgeApostrophe)
-	and name_problem("hiSTory") == Err(Reserved)
-	and name_problem(Str.repeat("😀", 15).concat("a")) == Ok({})
+		== Err(Empty)
+		and name_problem(Str.repeat("😀", 16)) == Err(TooLong)
+		and name_problem("'a:b'") == Err(ForbiddenCharacter(":"))
+		and name_problem("a\u(85)b") == Err(ForbiddenCharacter("\u(85)"))
+		and name_problem("'History") == Err(EdgeApostrophe)
+		and name_problem("hiSTory") == Err(Reserved)
+		and name_problem(Str.repeat("😀", 15).concat("a")) == Ok({})
 
 ## A sheet's own problem comes before a repeat of an earlier name, and
 ## names come before cells.
 expect {
 	sheet = |name, rows| { name, rows }
 	predict_create([sheet("Data", [[IsoDate({ text: "x", valid: Bool.False })]]), sheet("DATA", []), sheet("a:b", [])])
-	== Err(DuplicateSheetName("DATA"))
-	and predict_create([sheet("Data", [[Blank, IsoDate({ text: "x", valid: Bool.False })]]), sheet("é", []), sheet("É", [])]) == Err(UnwritableCell({ sheet: "Data", row: 1, column: 2, reason: IsoDate }))
+		== Err(DuplicateSheetName("DATA"))
+		and predict_create([sheet("Data", [[Blank, IsoDate({ text: "x", valid: Bool.False })]]), sheet("é", []), sheet("É", [])]) == Err(UnwritableCell({ sheet: "Data", row: 1, column: 2, reason: IsoDate }))
 }
 
 ## Excel's leap day and day 0 make dates; 1900-02-29 is no ISO date.
