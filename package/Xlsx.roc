@@ -231,59 +231,27 @@ workbook_rels_xml = {
 	Document.render(root)
 }
 
-## Generate xl/worksheets/sheet1.xml
-##
-## The other four parts of the archive are built from literals alone, so the
-## compiler builds them while type checking and proves the `Ok`. The
-## worksheet holds the caller's cells, so it is built at runtime, with
-## `Element.new_lossy`, which cannot fail. There is nothing in it for roc-xml
-## to repair: cell values go in through `Node.text_lossy`, every name is a
-## constant, and cell references are letters and digits. A test below gives
-## the same tree to `Element.new` to prove it.
+## Render the worksheet a row at a time. The ZIP compressor takes the
+## complete worksheet bytes, but the XML tree only needs to hold one row.
 generate_sheet : List(Str), List(Xlsx.Row) -> Str
-generate_sheet = |headers, rows|
-	Document.render(Element.new_lossy("worksheet", worksheet_attributes, worksheet_children(headers, rows), Drop))
-
-worksheet_attributes : Dict(Str, Str)
-worksheet_attributes = Dict.single("xmlns", xmlns_spreadsheetml)
-
-## What the worksheet element holds: the sheet data, with the headers as row
-## 1 and the data rows after it.
-worksheet_children : List(Str), List(Xlsx.Row) -> List(Node)
-worksheet_children = |headers, rows| {
-	# Build header row (row 1)
-	header_cells = headers.map_with_index(
-		|header, index| {
-			col_letter = column_letter(index)
-			cell_ref = "${col_letter}1"
-			create_inline_str_cell(cell_ref, header)
-		},
-	)
-
-	header_row = Node.element("row", Dict.single("r", "1"), header_cells)
-
-	# Build data rows (starting from row 2)
-	data_rows = rows.map_with_index(
-		|row, row_index| {
-			row_num = row_index + 2 # Rows start at 1, and headers are row 1
-
-			cells = row.map_with_index(
-				|cell_value, col_index| {
-					col_letter = column_letter(col_index)
-					cell_ref = "${col_letter}${row_num.to_str()}"
-					create_inline_str_cell(cell_ref, cell_value)
-				},
-			)
-
-			Node.element("row", Dict.single("r", row_num.to_str()), cells)
-		},
-	)
-
-	# Combine header and data rows
-	all_rows = data_rows.prepend(header_row)
-
-	[Node.element("sheetData", Dict.empty(), all_rows)]
+generate_sheet = |headers, rows| {
+	prefix = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<worksheet xmlns=\"${xmlns_spreadsheetml}\"><sheetData>"
+	var $xml = List.concat(prefix.to_utf8(), render_row("1", headers))
+	var $number = 2.U64
+	for row in rows {
+		$xml = List.concat($xml, render_row($number.to_str(), row))
+		$number = $number + 1
+	}
+	Str.from_utf8_lossy(List.concat($xml, "</sheetData></worksheet>".to_utf8()))
 }
+
+render_row : Str, Xlsx.Row -> List(U8)
+render_row = |number, row|
+	Element.new_lossy("row", Dict.single("r", number), row_cells(number, row), Drop).render().to_utf8()
+
+row_cells : Str, Xlsx.Row -> List(Node)
+row_cells = |number, row|
+	row.map_with_index(|value, index| create_inline_str_cell("${column_letter(index)}${number}", value))
 
 ## Convert column index to column letter (A, B, C, ..., Z, AA, AB, ..., ZZ, AAA, ...)
 column_letter : U64 -> Str
@@ -319,7 +287,7 @@ Xlsx := [].{
 	##
 	## ## Cell values
 	##
-	## Any string is a valid cell value, and Excel shows it exactly as given:
+	## The writer encodes the supplied text without truncating it.
 	##
 	## - Leading and trailing whitespace and line endings are kept, carriage
 	##   returns included.
@@ -333,6 +301,7 @@ Xlsx := [].{
 	## - All cells are stored as strings (no number or date formatting)
 	## - No styling, formulas, or multiple sheets
 	## - Excel opens at most 1,048,576 rows and 16,384 columns per sheet
+	## - Excel limits cell text to 32,767 characters and 253 line feeds
 	create : { headers : List(Str), rows : List(Row) } -> List(U8)
 	create = |{ headers, rows }| {
 		# Generate all XML files
@@ -581,14 +550,18 @@ expect {
 	sheet.contains(">line_x0007_</t>")
 }
 
-# The worksheet is repaired rather than checked, so nothing at runtime would
-# report a name XML cannot express. This does: the same tree passes the
-# check, with cells holding everything XML cannot express, so there is
-# nothing for roc-xml to repair and the two agree on the XML.
+# Rendering one row at a time must agree byte for byte with rendering a
+# single strictly checked XML tree, including cells with escaped characters.
 expect {
 	headers = ["Log", "_x0041_"]
 	rows = [["bell\u(7)", "\u(0)\u(1B)\u(FFFE)\u(FFFF)"], ["a\r\nb", "<&>\"'", "extra"], []]
-	match Element.new("worksheet", worksheet_attributes, worksheet_children(headers, rows)) {
+	row_nodes = rows.prepend(headers).map_with_index(
+		|row, index| {
+			number = (index + 1).to_str()
+			Node.element("row", Dict.single("r", number), row_cells(number, row))
+		},
+	)
+	match Element.new("worksheet", Dict.single("xmlns", xmlns_spreadsheetml), [Node.element("sheetData", Dict.empty(), row_nodes)]) {
 		Ok(checked) => Document.render(checked) == generate_sheet(headers, rows)
 		Err(_) => Bool.False
 	}

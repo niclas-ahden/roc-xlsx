@@ -57,3 +57,18 @@ thread. Both runs verified 600,000 rows and 3,000,000 cells across 12 scans.
 XML tokenization and ZIP CRC checking remained visible in the fold profile.
 The sampler reported peak physical footprints of 16.7M for fold and 53.1M
 for collect.
+
+## Writer memory
+
+Build the writer benchmark and measure a workbook with 50,000 data rows and
+five inline-string cells per row.
+
+```sh
+roc build --opt=speed --debug --output=/tmp/xlsx-write-bench examples/bench/write.roc
+/usr/bin/time -l /tmp/xlsx-write-bench 50000 /tmp/xlsx-write-workload.xlsx
+```
+
+On Apple silicon with Roc 0.1.0-RC2, five alternating runs before and after
+switching to row-at-a-time rendering gave median peak RSS of 278.9 MiB and
+42.2 MiB. Median wall time went from 0.89 s to 0.78 s. The XLSX output was
+byte-identical across both builds.

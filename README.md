@@ -39,7 +39,7 @@ See [examples](examples/) for a runnable program.
 
 ## Cell values
 
-Any string is a valid cell value and Excel and most other readers shows it exactly as given. Leading and trailing whitespace and line endings are kept, carriage returns included. Characters XML cannot express, such as control characters, are written the way Excel writes them, as `_xHHHH_`, which Excel decodes on load.
+The writer preserves leading and trailing whitespace and line endings, including carriage returns. It writes characters XML cannot express, such as control characters, using the `_xHHHH_` escapes that Excel decodes on load. Excel imposes its own limits, including 32,767 characters and 253 line feeds per cell. [Excel specifications and limits](https://support.microsoft.com/en-us/excel/excel-specifications-and-limits)
 
 ## Reading workbooks
 
