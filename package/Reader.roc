@@ -175,7 +175,7 @@ Reader :: [].{
 			Ok(rel) => {
 				path = resolve_target(workbook_part.path, rel)?
 				part = read_part(source, $entries, path, limits.max_shared_strings_bytes)?
-				fold_elements(part, limits, Spreadsheet, ["sst", "si"], AnyContainers, [], |acc, item| Ok(acc.append(rich_text(item))))?
+				read_shared_strings(part, limits)?
 			}
 			Err(_) => []
 		}
@@ -762,6 +762,89 @@ rich_text = |element| {
 	Str.from_utf8_lossy($bytes)
 }
 
+# Shared strings need only their direct text and rich-text runs. Consume source
+# events to avoid building a temporary XML tree for each table entry.
+# The current depth also tracks ignored subtrees, so only the direct
+# si/t and si/r/t paths contribute text.
+SharedStringState : {
+	depth : U64,
+	scope : [OutsideItem, InItem, InRun],
+	text_depth : U64,
+	text : Str,
+	value : Str,
+	wrong_root : Bool,
+	strings : List(Str),
+}
+
+read_shared_strings : Part, Reader.Limits -> Try(List(Str), Reader.ReadError)
+read_shared_strings = |part, limits| {
+	props : Xml.ReaderProps
+	props = { max_depth: limits.max_xml_depth, max_elements: limits.max_xml_elements, max_attributes: limits.max_xml_attributes }
+	initial : SharedStringState
+	initial = { depth: 0, scope: OutsideItem, text_depth: 0, text: "", value: "", wrong_root: Bool.False, strings: [] }
+	read = XmlNs.fold_source(part.text, props, initial, read_shared_event) ? |error| XmlRead({ path: part.path, error })
+	if read.wrong_root {
+		Err(UnexpectedRoot({ path: part.path, expected: "sst" }))
+	} else {
+		Ok(read.strings)
+	}
+}
+
+read_shared_event : SharedStringState, XmlNs.SourceEvent -> SharedStringState
+read_shared_event = |state, event| {
+	if state.wrong_root {
+		return state
+	}
+	match event {
+		Start(tag) => {
+			if state.depth == 0 {
+				{ ..state, depth: if (tag.empty) 0 else 1, wrong_root: !is_sheet_name(tag.name, "sst") }
+			} else if tag.empty {
+				if state.depth == 1 and is_sheet_name(tag.name, "si") {
+					{ ..state, strings: state.strings.append("") }
+				} else {
+					state
+				}
+			} else {
+				child = { ..state, depth: state.depth + 1 }
+				if state.depth == 1 and is_sheet_name(tag.name, "si") {
+					{ ..child, scope: InItem }
+				} else if state.scope == InItem and state.depth == 2 and is_sheet_name(tag.name, "r") {
+					{ ..child, scope: InRun }
+				} else if ((state.scope == InItem and state.depth == 2) or (state.scope == InRun and state.depth == 3)) and is_sheet_name(tag.name, "t") {
+					{ ..child, text_depth: child.depth }
+				} else {
+					child
+				}
+			}
+		}
+		End(_) => {
+			parent = { ..state, depth: state.depth - 1 }
+			if state.text_depth == state.depth {
+				decoded = decode_xstring(state.text)
+				{ ..parent, text_depth: 0, text: "", value: append_text(state.value, decoded) }
+			} else if state.scope == InRun and state.depth == 3 {
+				{ ..parent, scope: InItem }
+			} else if state.scope == InItem and state.depth == 2 {
+				{ ..parent, scope: OutsideItem, value: "", strings: state.strings.append(state.value) }
+			} else {
+				parent
+			}
+		}
+		Text(fragment) | CData(fragment) if state.text_depth == state.depth =>
+			{ ..state, text: append_text(state.text, fragment.value) }
+		_ => state
+	}
+}
+
+append_text : Str, Str -> Str
+append_text = |prefix, text|
+	if prefix.is_empty() {
+		text
+	} else {
+		prefix.concat(text)
+	}
+
 # ST_Xstring decoding takes one pass, so an escaped underscore does not
 # introduce another escape. A UTF-16 surrogate pair is decoded as one scalar.
 decode_xstring : Str -> Str
@@ -946,4 +1029,21 @@ expect {
 	test_worksheet("<s:sheetData/>", {}) == Ok([])
 		and test_worksheet("<s:row/>", {}) == Err(InvalidContainer({ path: "separate/data.xml", name: "sheetData", reason: Missing }))
 		and test_worksheet("<s:sheetData><s:row/></s:sheetData><s:sheetData/>", {}) == Err(InvalidContainer({ path: "separate/data.xml", name: "sheetData", reason: Duplicate }))
+}
+
+## The shared-string scanner preserves item indices, XML text fragments and rich runs.
+expect {
+	part = { path: "shared.xml", text: "<m:sst xmlns:m='${sheet_ns}' xmlns:other='urn:other'><m:si/><other:si><m:t>not an item</m:t></other:si><m:si><m:t>a<![CDATA[_x00]]>0D_&amp;b</m:t></m:si><m:si><m:r><m:rPr/><m:t>A</m:t></m:r><m:rPh sb='0' eb='1'><m:t>phonetic</m:t></m:rPh><m:r><m:t>C</m:t></m:r></m:si></m:sst>" }
+	read_shared_strings(part, {}) == Ok(["", "a\r&b", "AC"])
+}
+
+## A shared-string table reports the same root and XML limits as worksheet parsing.
+expect {
+	wrong = { path: "shared.xml", text: "<si xmlns='${sheet_ns}'/>" }
+	valid = { path: "shared.xml", text: "<sst xmlns='${sheet_ns}'><si><t>test</t></si></sst>" }
+	read_shared_strings(wrong, {}) == Err(UnexpectedRoot({ path: wrong.path, expected: "sst" }))
+		and match read_shared_strings(valid, { max_xml_elements: 2 }) {
+			Err(XmlRead({ error: LimitExceeded(_), .. })) => Bool.True
+			_ => Bool.False
+		}
 }
