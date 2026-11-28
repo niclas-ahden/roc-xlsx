@@ -17,7 +17,7 @@ esac
 example_dir=$(cd "$(dirname "$0")" && pwd)
 mode=${2:-fold}
 rows=${3:-50000}
-iterations=${4:-200}
+iterations=${4:-12}
 seconds=${5:-3}
 
 case "$mode" in

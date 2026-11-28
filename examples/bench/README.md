@@ -25,8 +25,8 @@ is built with optimizations and debug symbols, and its local binary is signed
 to allow the sampler to attach.
 
 ```sh
-examples/bench/profile.sh /tmp/xlsx-fold-profile fold 50000 200 3
-examples/bench/profile.sh /tmp/xlsx-collect-profile collect 50000 200 3
+examples/bench/profile.sh /tmp/xlsx-fold-profile fold 50000 12 3
+examples/bench/profile.sh /tmp/xlsx-collect-profile collect 50000 12 3
 ```
 
 The last argument is the sampling duration in seconds. Increase the scan count
