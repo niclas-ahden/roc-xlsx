@@ -100,7 +100,10 @@ Archive :: {
 	## original order, with its name and compressed payload unchanged, then
 	## the central directory. ZIP headers are written afresh.
 	chunks : Archive -> Iter(List(U8))
-	chunks = |source|
+	chunks = |source| {
+		if source.removed.is_empty() and source.replaced.is_empty() {
+			return copied_chunks(source.bytes, source.entries)
+		}
 		Iter.custom(
 			Writing({ at: 0, output: Zip.writer({}) }),
 			Ok(source.entries.len() - source.removed.len() + 1),
@@ -108,7 +111,6 @@ Archive :: {
 				match state {
 					Writing({ at, output }) => {
 						var $at = at
-						# An archive without edits copies every entry, without folding names.
 						while !source.removed.is_empty() and $at < source.entries.len() and source.removed.contains(key_at(source, $at)) {
 							$at = $at + 1
 						}
@@ -130,6 +132,7 @@ Archive :: {
 					Written => Err(NoMore)
 				},
 		)
+	}
 
 	## The archive with a part's content replaced. Its name and its place in
 	## the archive stay; it is compressed afresh when written.
@@ -250,6 +253,27 @@ Archive :: {
 	}
 }
 
+# This iterator needs only the validated source and its ordered entries.
+copied_chunks : List(U8), List(Zip.Entry) -> Iter(List(U8))
+copied_chunks = |bytes, entries|
+	Iter.custom(
+		Writing({ at: 0, output: Zip.writer({}) }),
+		Ok(entries.len() + 1),
+		|state|
+			match state {
+				Writing({ at, output }) =>
+					match entries.get(at) {
+						Ok(entry) => {
+							copied = Zip.compressed(bytes, entry) ?? crash "roc-xlsx bug: Archive.open checked the entry's compressed data"
+							added = Zip.add(output, Copied(copied)) ?? crash "roc-xlsx bug: Archive.open checked every entry, yet roc-zip refused to write one"
+							Ok((added.chunk, Writing({ at: at + 1, output: added.writer })))
+						}
+						Err(_) => Ok((Zip.finish(output), Written))
+					}
+				Written => Err(NoMore)
+			},
+	)
+
 # Keep the normalized path as the key. Feed common short path lengths to the
 # hasher in fixed-width pieces while preserving full string equality.
 PartKey :: Str.{
@@ -327,12 +351,38 @@ expect {
 	Zip.extract(Archive.to_bytes(archive))? == Zip.extract(bytes)? and archive.part_name("[Content_Types].xml") == Ok("[content_types].XML")
 }
 
-## Chunks are the entries in order, then the directory.
+## Chunks preserve each local record and emit the central directory last.
 expect {
-	parts = [{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() }, { path: "a.bin", content: [1, 2, 3] }]
-	archive = Archive.open(Archive.create(parts), 8)?
-	chunks = List.from_iter(Archive.chunks(archive))
-	chunks.len() == 3 and Zip.extract(chunks.fold([], List.concat))? == parts
+	parts = [
+		{ path: "[Content_Types].xml", content: "<Types/>".to_utf8() },
+		{ path: "compressed.bin", content: List.repeat(42.U8, 512) },
+		{ path: "stored.bin", content: [1, 2, 3] },
+	]
+	bytes = Archive.create(parts)
+	archive = Archive.open(bytes, 8)?
+	entries = Zip.entries(bytes)?
+	var $writer = Zip.writer({})
+	var $expected = []
+	for entry in entries {
+		added = Zip.add($writer, Copied(Zip.compressed(bytes, entry)?))?
+		$expected = $expected.append(added.chunk)
+		$writer = added.writer
+	}
+	expected = $expected.append(Zip.finish($writer))
+	chunks = archive.chunks()
+	initial_len = chunks.len_if_known()
+	match chunks.next() {
+		One({ item, rest }) => {
+			whole = archive.to_bytes()
+			initial_len == Ok(4)
+				and expected.first() == Ok(item)
+				and rest.len_if_known() == Ok(3)
+				and List.from_iter(rest) == expected.drop_first(1)
+				and expected.fold([], List.concat) == whole
+				and Zip.extract(whole)? == parts
+		}
+		_ => Bool.False
+	}
 }
 
 expect {
