@@ -266,6 +266,7 @@ Xlsx :: [].{
 	Workbook :: {
 		archive : Archive,
 		worksheets : List(SheetEntry),
+		sheet_index : SheetIndex,
 		context : Context,
 		limits : Limits,
 		metadata : Metadata,
@@ -282,7 +283,10 @@ Xlsx :: [].{
 		## them, without regard to case; ASCII letters are folded.
 		sheet : Workbook, Str -> Try(Sheet, [SheetNotFound(Str)])
 		sheet = |workbook, name| {
-			index = workbook.worksheets.find_first_index(|entry| entry.name.caseless_ascii_equals(name)) ? |_| SheetNotFound(name)
+			index = match workbook.sheet_index {
+				Linear => workbook.worksheets.find_first_index(|entry| entry.name.caseless_ascii_equals(name)) ? |_| SheetNotFound(name)
+				Indexed(names) => Box.unbox(names).get(Archive.ascii_lowercase(name)) ? |_| SheetNotFound(name)
+			}
 			entry = workbook.worksheets.get(index) ? |_| SheetNotFound(name)
 			Ok({ workbook, index, entry })
 		}
@@ -428,7 +432,7 @@ Xlsx :: [].{
 	open : List(U8), Limits -> Try(Workbook, OpenError)
 	open = |bytes, limits|
 		match open_parts(bytes, limits) {
-			Ok({ archive, worksheets, context, metadata }) => Ok({ archive, worksheets, context, limits, metadata })
+			Ok({ archive, worksheets, sheet_index, context, metadata }) => Ok({ archive, worksheets, sheet_index, context, limits, metadata })
 			Err(failure) => Err(open_error(failure))
 		}
 
@@ -824,9 +828,12 @@ civil_from_days = |since_epoch| {
 # A worksheet listed by the workbook, with the name of its part.
 SheetEntry : { name : Str, part : [Part(Str), NoPart], visibility : [Visible, Hidden, VeryHidden] }
 
+# A boxed table keeps the workbook small on the usual linear lookup path.
+SheetIndex : [Linear, Indexed(Box(Dict(Str, U64)))]
+
 Part : { path : Str, text : Str }
 
-open_parts : List(U8), Xlsx.Limits -> Try({ archive : Archive, worksheets : List(SheetEntry), context : Context, metadata : Metadata }, Failure)
+open_parts : List(U8), Xlsx.Limits -> Try({ archive : Archive, worksheets : List(SheetEntry), sheet_index : SheetIndex, context : Context, metadata : Metadata }, Failure)
 open_parts = |bytes, limits| {
 	source = Archive.open(bytes, limits.max_entries) ? |error| archive_failure(error, limits)
 	root = read_part(source, limits, "_rels/.rels", MaxMetadataBytes)?
@@ -886,7 +893,22 @@ open_parts = |bytes, limits| {
 	# Without a stylesheet, the one cell format is the default, General.
 	context = { strings, formats: if (formats.is_empty()) [general_format] else formats, system: listed.system }
 	metadata = { workbook: workbook_part.path, relationships: workbook_rels.path, calc_chain: calc_chain(workbook_part.path, relationships)? }
-	Ok({ archive: source, worksheets, context, metadata })
+	Ok({ archive: source, worksheets, sheet_index: index_sheet_names(worksheets), context, metadata })
+}
+
+# The metadata walk already validated the names and resolved every worksheet.
+index_sheet_names : List(SheetEntry) -> SheetIndex
+index_sheet_names = |worksheets| {
+	if worksheets.len() < 64 {
+		return Linear
+	}
+	var $names = Dict.with_capacity(worksheets.len())
+	var $at = 0.U64
+	for sheet in worksheets {
+		$names = $names.insert(Archive.ascii_lowercase(sheet.name), $at)
+		$at = $at + 1
+	}
+	Indexed(Box.box($names))
 }
 
 Relationship : { kind : Str, target : Str, mode : Str }
@@ -2468,6 +2490,42 @@ test_open = |sheets, relationships| {
 		{ path: "s.xml", content: "<worksheet xmlns='${namespace}'><sheetData/></worksheet>".to_utf8() },
 	]
 	Xlsx.open(Archive.create(parts), {})
+}
+
+## Case-insensitive hits and authored miss spellings across the index threshold.
+expect [1.U64, 10, 63, 64].all(
+	|count| {
+		sheets = List.repeat({}, count).map_with_index(|_, at| "<sheet name='Tab${(at + 1).to_str()}' r:id='s'/>")
+		match test_open(Str.join_with(sheets, ""), "") {
+			Ok(workbook) =>
+				workbook.sheets().len() == count
+					and workbook.sheet("tAB${count.to_str()}").map_ok(|sheet| sheet.name()) == Ok("Tab${count.to_str()}")
+					and workbook.sheet("Not A Tab").map_ok(|_| {}) == Err(SheetNotFound("Not A Tab"))
+			Err(_) => Bool.False
+		}
+	},
+)
+
+## Large workbooks resolve worksheet names with the same ASCII folding and
+## order as small workbooks. Other tabs reserve names without being listed.
+expect {
+	sheets = List.repeat({}, 63).map_with_index(|_, at| "<sheet name='Tab${(at + 1).to_str()}' r:id='s'/>")
+	chart = "<sheet name='Chart' r:id='chart'/>"
+	module_tab = "<sheet name='ÄModule' state='hidden' r:id=''/>"
+	rels = "<Relationship Id='chart' Type='${office_rel_ns}/chartsheet' Target='chart.xml'/>"
+	listed = Str.join_with(sheets.take_first(1).concat([chart]).concat(sheets.drop_first(1)), "")
+	# The chartsheet is skipped even between indexed worksheets.
+	workbook = test_open(listed.concat(module_tab), rels)?
+	opened = workbook.sheet("TAB63")?
+	hidden = workbook.sheet("ÄMODULE")?
+	workbook.sheets().len() == 64
+		and opened.name() == "Tab63"
+		and hidden.name() == "ÄModule"
+		and hidden.visibility() == Hidden
+		and hidden.read_rows() == Ok([])
+		and workbook.sheet("ämodule").map_ok(|_| {}) == Err(SheetNotFound("ämodule"))
+		and workbook.sheet("CHART").map_ok(|_| {}) == Err(SheetNotFound("CHART"))
+		and test_open(listed.concat("<sheet name='tAb63' r:id='s'/>"), rels).map_ok(|_| {}) == Err(InvalidSheet({ part: "book.xml", problem: DuplicateName("tAb63") }))
 }
 
 ## Malformed sheet and relationship records name what is missing or wrong.
