@@ -1321,9 +1321,121 @@ read_sheet = |path, relationships, source, element| {
 # reuses the bindings in scope for subtrees without their own declarations.
 ElementData : {
 	name : Xml.Namespaced.Name,
-	bindings : List(Xml.Namespaced.Binding),
 	attributes : List(Xml.Namespaced.Attribute),
-	children : List(Xml.Namespaced.Node),
+	children : List(WorksheetNode),
+}
+
+WorksheetNode := [Branch(WorksheetHead, List(WorksheetNode)), Leaf(WorksheetHead, Str), Text(Str)]
+
+WorksheetKind : [CellNode, CellValueNode, ValueNode, FormulaNode, InlineNode, TextNode, RunNode, AlternateContentNode, FallbackNode, OtherNode]
+
+WorksheetHead : { kind : WorksheetKind, attributes : WorksheetAttributes }
+
+WorksheetAttributes : [Expanded(List(Xml.Namespaced.Attribute)), Unqualified(List(Xml.Attribute))]
+
+compatibility_kind : Xml.Namespaced.Name -> WorksheetKind
+compatibility_kind = |name| {
+	if is_alternate_content(name) {
+		AlternateContentNode
+	} else if name.local == "Fallback" and name.namespace == Uri(markup_compatibility_ns) {
+		FallbackNode
+	} else {
+		OtherNode
+	}
+}
+
+compatibility_local_kind : Str -> WorksheetKind
+compatibility_local_kind = |local| match local {
+	"AlternateContent" => AlternateContentNode
+	"Fallback" => FallbackNode
+	_ => OtherNode
+}
+
+spreadsheet_local_kind : Str -> WorksheetKind
+spreadsheet_local_kind = |local| match local {
+	"c" => CellNode
+	"v" => ValueNode
+	"f" => FormulaNode
+	"is" => InlineNode
+	"t" => TextNode
+	"r" => RunNode
+	_ => OtherNode
+}
+
+worksheet_head : Xml.Namespaced.Name, List(Xml.Namespaced.Binding), List(Xml.Namespaced.Attribute) -> WorksheetHead
+worksheet_head = |name, _, attributes| {
+	kind = spreadsheet_local_kind(name.local)
+	{ kind: if (kind == OtherNode) compatibility_kind(name) else if (in_family(name, Spreadsheet)) kind else OtherNode, attributes: Expanded(attributes) }
+}
+
+WorksheetScope : [SpreadsheetScope, CompatibilityScope, OtherScope]
+
+# Preparation classifies the actual namespace of each eligible name.
+worksheet_scope : Xml.Namespaced.Namespace -> WorksheetScope
+worksheet_scope = |namespace| {
+	if namespace == Uri(sheet_ns) or namespace == Uri(strict_sheet_ns) {
+		SpreadsheetScope
+	} else if namespace == Uri(markup_compatibility_ns) {
+		CompatibilityScope
+	} else {
+		OtherScope
+	}
+}
+
+# A cell can keep lexical attributes when every one is modeled. The
+# namespace determines its kind independently of the spelling of its prefix.
+worksheet_prepared_head : WorksheetScope, [Unprefixed, Prefix(Str)], Str, List(Xml.Attribute) -> Try(WorksheetHead, [UseExpanded])
+worksheet_prepared_head = |scope, _, local, attributes| {
+	kind = match scope {
+		SpreadsheetScope => spreadsheet_local_kind(local)
+		CompatibilityScope => compatibility_local_kind(local)
+		OtherScope => OtherNode
+	}
+	if attributes.is_empty() {
+		Ok({ kind, attributes: Expanded([]) })
+	} else if kind == CellNode and attributes.all(|item| item.name == "r" or item.name == "s" or item.name == "t") {
+		Ok({ kind, attributes: Unqualified(attributes) })
+	} else {
+		Err(UseExpanded)
+	}
+}
+
+# Only cells using the three modeled attributes take the unqualified path.
+expanded_attributes : WorksheetAttributes -> List(Xml.Namespaced.Attribute)
+expanded_attributes = |attributes| match attributes {
+	Expanded(items) => items
+	Unqualified(_) => []
+}
+
+worksheet_projection = {
+	head: worksheet_head,
+	text: |value| Text(value),
+	branch: |head, children| Branch(head, children),
+	leaf: |head, child| match child {
+		Text(value) => Leaf(head, value)
+		Leaf(value_head, value) if head.kind == CellNode and value_head.kind == ValueNode =>
+			Leaf({ ..head, kind: CellValueNode }, value)
+		_ => Branch(head, [child])
+	},
+}
+
+# Convert only rows selected from an already validated alternate wrapper.
+adapt_xml_node : Xml.Namespaced.Node -> WorksheetNode
+adapt_xml_node = |node| match node {
+	Text(value) => Text(value)
+	Element(item) => Branch(worksheet_head(item.name, item.bindings, item.attributes), item.children.map(adapt_xml_node))
+}
+
+node_kind : WorksheetNode -> WorksheetKind
+node_kind = |node| match node {
+	Branch(head, _) | Leaf(head, _) => head.kind
+	Text(_) => OtherNode
+}
+
+node_children : WorksheetNode -> List(WorksheetNode)
+node_children = |node| match node {
+	Branch(_, children) => children
+	_ => []
 }
 
 # A resumable walk over the elements at the end of `names`. The pull reader
@@ -1403,10 +1515,23 @@ walk_next_for = |state, selection| {
 					target = if selection == StyleFormats {
 						# Style entries only need the attributes, but a malformed
 						# descendant still takes priority over a format-id error.
-						read_style_start(rest, { name: start.name, bindings: start.bindings, attributes: start.attributes, children: [] })
-					} else rest.element()
+						read_style_start(rest, { name: start.name, attributes: start.attributes, children: [] })
+					} else if check_worksheet {
+						match rest.element_with_prepared_leaf(worksheet_projection, worksheet_scope, worksheet_prepared_head) {
+							Element(Branch(head, children), next) => Element({ name: start.name, attributes: expanded_attributes(head.attributes), children }, next)
+							Failed(error) => Failed(error)
+							_ => NotAfterStart
+						}
+					} else {
+						# A directly matched metadata node needs only its root.
+						match rest.element() {
+							Element(Element(item), next) => Element({ name: item.name, attributes: item.attributes, children: [] }, next)
+							Failed(error) => Failed(error)
+							_ => NotAfterStart
+						}
+					}
 					match target {
-						Element(Element(item), next) => {
+						Element(item, next) => {
 							resumed = {
 								..state,
 								reader: next,
@@ -1446,10 +1571,13 @@ walk_next_for = |state, selection| {
 						match rest.element() {
 							Element(node, next) => {
 								target = if (properties_site) "workbookPr" else $names.last() ?? ""
-								found = selected([node]).keep_oks(
+								found = select_xml([node]).keep_oks(
 									|child|
 										match child {
-											Element(element) if in_family(element.name, state.family) and element.name.local == target => Ok(element)
+											Element(item) if in_family(item.name, state.family) and item.name.local == target => {
+												children = if (check_worksheet) item.children.map(adapt_xml_node) else []
+												Ok({ name: item.name, attributes: item.attributes, children })
+											}
 											_ => Err(Skipped)
 										},
 								)
@@ -1497,7 +1625,7 @@ walk_next_for = |state, selection| {
 	}
 }
 
-read_style_start : Xml.Namespaced.Reader, ElementData -> [Element(Xml.Namespaced.Node, Xml.Namespaced.Reader), Failed(Xml.Namespaced.ReadError), NotAfterStart]
+read_style_start : Xml.Namespaced.Reader, ElementData -> [Element(ElementData, Xml.Namespaced.Reader), Failed(Xml.Namespaced.ReadError), NotAfterStart]
 read_style_start = |after_start, item| {
 	var $reader = after_start
 	var $depth = 1.U64
@@ -1513,7 +1641,7 @@ read_style_start = |after_start, item| {
 			Event(End(_), rest) => {
 				$depth = $depth - 1
 				if $depth == 0 {
-					return Element(Element(item), rest)
+					return Element(item, rest)
 				}
 				$reader = rest
 			}
@@ -1576,37 +1704,43 @@ is_alternate_content = |name| name.local == "AlternateContent" and name.namespac
 # reader understands SpreadsheetML and none of the extensions a Choice exists
 # to require, so it takes the Fallback, if any, in place of each
 # AlternateContent, and nothing without one.
-selected : List(Xml.Namespaced.Node) -> List(Xml.Namespaced.Node)
-selected = |children| {
+selected : List(WorksheetNode) -> List(WorksheetNode)
+selected = |children| select_nodes(children, node_kind, node_children)
+
+select_xml : List(Xml.Namespaced.Node) -> List(Xml.Namespaced.Node)
+select_xml = |children| {
+	kind = |node| match node {
+		Element(item) => compatibility_kind(item.name)
+		Text(_) => OtherNode
+	}
+	children_of = |node| match node {
+		Element(item) => item.children
+		Text(_) => []
+	}
+	select_nodes(children, kind, children_of)
+}
+
+select_nodes : List(node), (node -> WorksheetKind), (node -> List(node)) -> List(node)
+select_nodes = |children, kind, children_of| {
+	alternate = |child| kind(child) == AlternateContentNode
 	match children {
-		[] | [Text(_)] => return children
-		[Element(element)] if !is_alternate_content(element.name) => return children
+		[] => return children
+		[child] if !alternate(child) => return children
 		_ => {}
 	}
-	alternate = |child|
-		match child {
-			Element(element) => is_alternate_content(element.name)
-			Text(_) => Bool.False
-		}
 	if !children.any(alternate) {
 		return children
 	}
 	var $out = List.with_capacity(children.len())
 	for child in children {
-		match child {
-			Element(element) if is_alternate_content(element.name) => {
-				for branch in element.children {
-					match branch {
-						Element(fallback) if fallback.name.local == "Fallback" and fallback.name.namespace == Uri(markup_compatibility_ns) => {
-							$out = $out.concat(selected(fallback.children))
-						}
-						_ => {}
-					}
+		if alternate(child) {
+			for branch in children_of(child) {
+				if kind(branch) == FallbackNode {
+					$out = $out.concat(select_nodes(children_of(branch), kind, children_of))
 				}
 			}
-			_ => {
-				$out = $out.append(child)
-			}
+		} else {
+			$out = $out.append(child)
 		}
 	}
 	$out
@@ -1644,8 +1778,18 @@ read_row = |path, context, previous, row| {
 	var $index = 0.U64
 	while $index < count {
 		match children.get($index) {
-			Ok(Element(element)) if is_sheet_name(element.name, "c") => {
-				cell = read_cell(path, context, number, suffix, $column, element)?
+			Ok(Leaf({ kind: CellValueNode, attributes }, value)) => {
+				cell = read_cell(path, context, number, suffix, $column, attributes, [], Ok(value))?
+				$cells = $cells.append(cell)
+				$column = cell.column
+			}
+			Ok(Branch(head, nodes)) if head.kind == CellNode or head.kind == CellValueNode => {
+				cell = read_cell(path, context, number, suffix, $column, head.attributes, nodes, Err(Missing))?
+				$cells = $cells.append(cell)
+				$column = cell.column
+			}
+			Ok(Leaf({ kind: CellNode, attributes }, _)) => {
+				cell = read_cell(path, context, number, suffix, $column, attributes, [], Err(Missing))?
 				$cells = $cells.append(cell)
 				$column = cell.column
 			}
@@ -1673,34 +1817,43 @@ has_canonical_row_digits = |raw, number| {
 	}
 }
 
-read_cell : Str, Context, U32, Str, U32, ElementData -> Try(Xlsx.Cell, Failure)
-read_cell = |path, context, row, suffix, previous, element| {
-	# The XML reader rejects duplicate attributes by expanded name.
-	var $address = Err(Missing)
-	var $style = Err(Missing)
-	var $kind = "n"
-	for item in element.attributes {
-		if item.name.namespace == NoNamespace {
-			match item.name.local {
-				"r" => {
-					$address = Ok(item.value)
+CellAttributes : { address : Try(Str, [Missing]), style : Try(Str, [Missing]), kind : Str }
+
+cell_attributes : WorksheetAttributes -> CellAttributes
+cell_attributes = |attributes| {
+	empty = { address: Err(Missing), style: Err(Missing), kind: "n" }
+	match attributes {
+		Unqualified(items) => items.fold(empty, |state, item| read_cell_attribute(state, item.name, item.value))
+		Expanded(items) => items.fold(
+			empty,
+			|state, item| {
+				if item.name.namespace == NoNamespace {
+					read_cell_attribute(state, item.name.local, item.value)
+				} else {
+					state
 				}
-				"s" => {
-					$style = Ok(item.value)
-				}
-				"t" => {
-					$kind = item.value
-				}
-				_ => {}
-			}
-		}
+			},
+		)
 	}
-	column = match $address {
-		Ok(address) => {
-			parsed_column = Coordinate.column_in_row(address, row, suffix) ? |_| InvalidCell({ part: path, reference: address, reason: Reference })
+}
+
+read_cell_attribute : CellAttributes, Str, Str -> CellAttributes
+read_cell_attribute = |state, name, value| match name {
+	"r" => { ..state, address: Ok(value) }
+	"s" => { ..state, style: Ok(value) }
+	"t" => { ..state, kind: value }
+	_ => state
+}
+
+read_cell : Str, Context, U32, Str, U32, WorksheetAttributes, List(WorksheetNode), Try(Str, [Missing]) -> Try(Xlsx.Cell, Failure)
+read_cell = |path, context, row, suffix, previous, attributes, children, known_raw| {
+	{ address, style, kind } = cell_attributes(attributes)
+	column = match address {
+		Ok(reference) => {
+			parsed_column = Coordinate.column_in_row(reference, row, suffix) ? |_| InvalidCell({ part: path, reference, reason: Reference })
 			# Cells within a row are sorted by column and listed once.
 			if parsed_column <= previous {
-				return Err(InvalidCell({ part: path, reference: address, reason: Order }))
+				return Err(InvalidCell({ part: path, reference, reason: Order }))
 			}
 			parsed_column
 		}
@@ -1713,42 +1866,53 @@ read_cell = |path, context, row, suffix, previous, element| {
 		}
 	}
 
-	invalid = |reason| InvalidCell({ part: path, reference: $address ?? Coordinate.reference({ row, column }), reason })
-	xf = match $style {
+	invalid = |reason| InvalidCell({ part: path, reference: address ?? Coordinate.reference({ row, column }), reason })
+	xf = match style {
 		Ok(raw) => xml_u32_index(raw) ? |_| invalid(Style)
 		Err(_) => 0
 	}
 	# The index names one of the stylesheet's cell formats (18.3.1.4).
 	format = context.formats.get(xf.to_u64()) ? |_| invalid(Style)
-	style = { xf, format: format.code }
+	cell_style = { xf, format: format.code }
+	# A packed cell has exactly one validated value child.
+	if known_raw.is_ok() {
+		value = cell_value(context, format.is_date, kind, known_raw, "") ? invalid
+		return Ok({ column, style: cell_style, value, formula: Constant })
+	}
 	var $formula = Constant
 	var $raw = Err(Missing)
 	var $inline = ""
-	match element.children {
-		[Element(node)] if is_sheet_name(node.name, "v") => {
-			value = cell_value(context, format.is_date, $kind, Ok(text_content(node)), "") ? invalid
-			return Ok({ column, style, value, formula: Constant })
+	match children {
+		[Leaf(head, text)] if head.kind == ValueNode => {
+			$raw = Ok(text)
 		}
-		[Element(node)] if is_sheet_name(node.name, "is") => {
-			$inline = rich_text(node)
+		[Branch(head, nodes)] if head.kind == ValueNode => {
+			$raw = Ok(text_content(nodes))
 		}
-		[Element(formula_node), Element(value_node)] if is_sheet_name(formula_node.name, "f") and is_sheet_name(value_node.name, "v") => {
-			$formula = read_formula(formula_node) ? |_| invalid(Formula)
-			$raw = Ok(text_content(value_node))
+		[Branch(head, nodes)] if head.kind == InlineNode => {
+			$inline = rich_text(nodes)
+		}
+		[Leaf(head, text), Leaf(value_head, value)] if head.kind == FormulaNode and value_head.kind == ValueNode => {
+			$formula = read_formula(expanded_attributes(head.attributes), text) ? |_| invalid(Formula)
+			$raw = Ok(value)
+		}
+		[formula, value] if node_kind(formula) == FormulaNode and node_kind(value) == ValueNode => {
+			$formula = formula_node(formula) ? |_| invalid(Formula)
+			$raw = Ok(node_text(value))
 		}
 		_ => {
-			for child in selected(element.children) {
+			for child in selected(children) {
 				match child {
-					Element(node) if in_family(node.name, Spreadsheet) => {
-						match node.name.local {
-							"v" => {
-								$raw = Ok(text_content(node))
+					Branch(head, _) | Leaf(head, _) => {
+						match head.kind {
+							ValueNode => {
+								$raw = Ok(node_text(child))
 							}
-							"is" => {
-								$inline = rich_text(node)
+							InlineNode => {
+								$inline = rich_text(node_children(child))
 							}
-							"f" => {
-								$formula = read_formula(node) ? |_| invalid(Formula)
+							FormulaNode => {
+								$formula = formula_node(child) ? |_| invalid(Formula)
 							}
 							_ => {}
 						}
@@ -1758,20 +1922,27 @@ read_cell = |path, context, row, suffix, previous, element| {
 			}
 		}
 	}
-	value = cell_value(context, format.is_date, $kind, $raw, $inline) ? invalid
-	Ok({ column, style, value, formula: $formula })
+	value = cell_value(context, format.is_date, kind, $raw, $inline) ? invalid
+	Ok({ column, style: cell_style, value, formula: $formula })
+}
+
+formula_node : WorksheetNode -> Try(Xlsx.Formula, [Invalid])
+formula_node = |node| match node {
+	Leaf(head, text) => read_formula(expanded_attributes(head.attributes), text)
+	Branch(head, children) => read_formula(expanded_attributes(head.attributes), text_content(children))
+	Text(_) => Err(Invalid)
 }
 
 # The formula types of ST_CellFormulaType. The calculation hints ca, aca
 # and bx are not modelled.
-read_formula : ElementData -> Try(Xlsx.Formula, [Invalid])
-read_formula = |node| {
+read_formula : List(Xml.Namespaced.Attribute), Str -> Try(Xlsx.Formula, [Invalid])
+read_formula = |attributes, raw| {
 	# Formula text is an ST_Xstring, escaped as cell text is.
-	text = decode_xstring(text_content(node))
+	text = decode_xstring(raw)
 	# The type is a string enumeration and references are ST_Ref and
 	# ST_CellRef strings, so their whitespace counts; the index and flags
 	# are xsd:unsignedInt and xsd:boolean, whose whitespace collapses.
-	exact = |name| attribute(node.attributes, name).map_err(|_| Invalid)
+	exact = |name| attribute(attributes, name).map_err(|_| Invalid)
 	attr = |name| exact(name).map_ok(trim_xml_space)
 	range_attr = |name| {
 		range = exact(name)?
@@ -2040,18 +2211,24 @@ xml_space_range = |bytes| {
 is_xml_space : U8 -> Bool
 is_xml_space = |byte| byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r'
 
-text_content : ElementData -> Str
-text_content = |node| {
-	match node.children {
+node_text : WorksheetNode -> Str
+node_text = |node| match node {
+	Leaf(_, text) | Text(text) => text
+	Branch(_, children) => text_content(children)
+}
+
+text_content : List(WorksheetNode) -> Str
+text_content = |children| {
+	match children {
 		[Text(text)] => text
 		_ => {
 			var $bytes = []
-			for child in node.children {
+			for child in children {
 				match child {
 					Text(text) => {
 						$bytes = $bytes.concat(text.to_utf8())
 					}
-					Element(_) => {}
+					Branch(_, _) | Leaf(_, _) => {}
 				}
 			}
 			Str.from_utf8_lossy($bytes)
@@ -2075,32 +2252,34 @@ preserves_space = |attributes, inherited|
 text_of : Str, Bool -> Str
 text_of = |raw, preserve| decode_xstring(if (preserve) raw else trim_xml_space(raw))
 
-t_text : ElementData -> Str
-t_text = |t| text_of(text_content(t), preserves_space(t.attributes, Bool.False))
+t_text : WorksheetNode -> Str
+t_text = |t| match t {
+	Branch(head, _) | Leaf(head, _) => text_of(node_text(t), preserves_space(expanded_attributes(head.attributes), Bool.False))
+	Text(_) => ""
+}
 
-rich_text : ElementData -> Str
-rich_text = |element| {
-	match element.children {
-		[Element(t)] if is_sheet_name(t.name, "t") => return t_text(t)
+rich_text : List(WorksheetNode) -> Str
+rich_text = |children| {
+	match children {
+		[Leaf(head, text)] if head.kind == TextNode => return text_of(text, preserves_space(expanded_attributes(head.attributes), Bool.False))
+		[node] if node_kind(node) == TextNode => return t_text(node)
 		_ => {}
 	}
 	var $text = ""
-	for child in element.children {
-		match child {
-			Element(t) if is_sheet_name(t.name, "t") => {
-				$text = $text.concat(t_text(t))
-			}
-			Element(run) if is_sheet_name(run.name, "r") => {
-				for run_child in run.children {
-					match run_child {
-						Element(t) if is_sheet_name(t.name, "t") => {
-							$text = $text.concat(t_text(t))
+	for child in children {
+		if node_kind(child) == TextNode {
+			$text = $text.concat(t_text(child))
+		} else {
+			match child {
+				Branch(head, run) if head.kind == RunNode => {
+					for run_child in run {
+						if node_kind(run_child) == TextNode {
+							$text = $text.concat(t_text(run_child))
 						}
-						_ => {}
 					}
 				}
+				_ => {}
 			}
-			_ => {}
 		}
 	}
 	$text
@@ -3755,11 +3934,11 @@ kept_cells = |part, limits, context| {
 			var $cells = state.cells
 			for child in selected(element.children) {
 				match child {
-					Element(c) if is_sheet_name(c.name, "c") => {
+					Branch(c, _) | Leaf(c, _) if c.kind == CellNode or c.kind == CellValueNode => {
 						cell = row.cells.get($at) ? |_| InvalidContainer({ part: part.path, name: "row", reason: Missing })
 						$at = $at + 1
 						$column = cell.column
-						extra = c.attributes
+						extra = expanded_attributes(c.attributes)
 							.keep_if(|item| !(item.name.namespace == NoNamespace and ["r", "s", "t"].contains(item.name.local)))
 							.map(|item| (qualified(item.name), item.value))
 						if !extra.is_empty() {
