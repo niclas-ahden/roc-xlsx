@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+  xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
+  xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2"
+  office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.spreadsheet">
+  <office:automatic-styles>
+    <number:boolean-style style:name="Bool"><number:boolean/></number:boolean-style>
+    <style:style style:name="Logical" style:family="table-cell" style:data-style-name="Bool"/>
+  </office:automatic-styles>
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="Source &amp; calc">
+        <table:table-row>
+          <table:table-cell office:value-type="string"><text:p>Item</text:p></table:table-cell>
+          <table:table-cell office:value-type="string"><text:p>Quantity</text:p></table:table-cell>
+          <table:table-cell office:value-type="string"><text:p>Double</text:p></table:table-cell>
+          <table:table-cell office:value-type="string"><text:p>Ready</text:p></table:table-cell>
+        </table:table-row>
+        <table:table-row>
+          <table:table-cell office:value-type="string"><text:p>Notebook</text:p></table:table-cell>
+          <table:table-cell office:value-type="float" office:value="4"/>
+          <table:table-cell table:formula="of:=[.B2]*2" office:value-type="float" office:value="8"/>
+          <table:table-cell table:style-name="Logical" office:value-type="boolean" office:boolean-value="true"/>
+        </table:table-row>
+        <table:table-row>
+          <table:table-cell office:value-type="string"><text:p>Pencil Ω</text:p></table:table-cell>
+          <table:table-cell office:value-type="float" office:value="5"/>
+          <table:table-cell table:formula="of:=[.B3]*2" office:value-type="float" office:value="10"/>
+          <table:table-cell table:style-name="Logical" office:value-type="boolean" office:boolean-value="false"/>
+        </table:table-row>
+      </table:table>
+      <table:table table:name="Lookup Ω">
+        <table:table-row table:number-rows-repeated="2"/>
+        <table:table-row>
+          <table:table-cell table:number-columns-repeated="3"/>
+          <table:table-cell office:value-type="string"><text:p>Second sheet</text:p></table:table-cell>
+        </table:table-row>
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document>

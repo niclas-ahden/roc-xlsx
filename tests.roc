@@ -1,15 +1,8 @@
 #!/usr/bin/env roc
-## All roc-xlsx tests: the package's `expect` blocks, then the integration
-## test.
-##
-## The `expect` blocks in Xlsx.roc cover column lettering, the XML each part
-## of the archive is made of, and escaping. tests/integration_test.roc covers
-## what those cannot: it writes spreadsheets to disk and hands them to a real
-## `unzip`, which verifies the archive and reads the worksheet back, to a real
-## `xmllint`, which parses every part, and to LibreOffice, which opens one and
-## reads the cells back. Those are the only external tools, and the flake's
-## dev shell provides them. LibreOffice is there on Linux only, and without
-## it that one test is skipped.
+## Run package expects, the fuzz targets' smoke run, the writer integration
+## tests, and the independent workbook snapshots and archive round-trip
+## oracles. The flake's dev shell
+## provides the external tools. On Linux it also includes LibreOffice.
 ##
 ##     nix develop -c ./tests.roc
 app [main!] {
@@ -24,9 +17,16 @@ main! = |_| {
 	Stdout.line!("== unit tests")?
 	run!("roc", ["test", "package/main.roc"])?
 
+	Stdout.line!("== fuzz targets: searches, proofs, examples and a short exploration")?
+	run!("roc", ["fuzz/smoke.roc"])?
+
 	Stdout.line!("== integration tests against a real ZIP reader")?
 	run!("roc", ["tests/integration_test.roc"])?
-	Ok({})
+
+	Stdout.line!("== workbook and round-trip oracles")?
+	python = if (Cmd.check_available!("python3")) "python3" else "python"
+	args = if (Cmd.check_available!("soffice")) ["oracle/check.py", "--soffice", "soffice"] else ["oracle/check.py"]
+	run!(python, args)
 }
 
 # Run a command with inherited stdio, failing the script on a nonzero exit.
