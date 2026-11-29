@@ -2438,6 +2438,14 @@ the latter samples. The prepared subtree builder still led wide and mixed
 iteration, at 300 of 1,494 and 193 of 1,490. The committed parser series
 passed all 3,153 parser tests and all 11 workbook and LibreOffice checks.
 
+Applying only the source dispatch change to roc-parser 7.0.0, with
+published ZIP and CRC32 and the current XLSX reader, reduced paired CPU
+by 8.7% on plain shared strings, 7.5% on prefixed XML, and 8.8% on rich
+text. Wide iteration used 2.0% less CPU. Styles-heavy opening and
+formula-wide iteration used 2.6% and 2.0% more, respectively, and mixed
+typed values stayed within 0.8%. Counts and typed checksums matched across
+six pairs per fixture. The standalone parser commit is `3f10a21`.
+
 Combining all three probes used 11.4–11.5% less paired CPU on plain
 and rich shared-string opening and 2.6% less on prefixed-wide iteration.
 Formula-wide iteration used 3.3% more CPU. The combined build passed 488
