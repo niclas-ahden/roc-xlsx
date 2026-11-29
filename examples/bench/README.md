@@ -1371,6 +1371,24 @@ within 0.8% paired CPU on all six writer shapes. All 132 XLSX tests passed,
 and outputs matched byte for byte and passed CRC verification. The probe
 stayed local.
 
+The ZIP RC5 ownership change alone on the fixed-table baseline reduced
+paired CPU by 65.5% for 20,000 one-row sheets, from median 1.749 s to
+0.560 s. Peak RSS fell from 86.4 MiB to 52.1 MiB. The 2,048 one-row and
+4,096 eight-row workloads used 4.9% and 7.2% less CPU. Both large-sheet
+controls stayed within 1.0%. Collecting output chunks in XLSX and
+assembling them in one allocation used 2.9% less CPU on the largest
+many-sheet fixture and increased peak RSS to 96.8 MiB. That probe stayed
+local. Every archive from all three arms matched byte for byte and passed
+independent CRC checks.
+
+In matched 20,000-sheet profiles, copies from the fresh-allocation branch
+of `RocList.reallocate` accounted for 965 of 1,758 baseline samples and
+798 of 1,489 samples with the XLSX assembly change. With the ZIP change,
+that branch had zero of 488 samples. Direct `memcpy` accounted for 9
+samples, and the largest remaining frames were matchfinder zeroing (121),
+DEFLATE processing (99), and CRC32 (57). The three sampled archives matched
+and all 20,005 entries passed CRC verification.
+
 Creating compressed slices when saving instead of retaining a second entry
 list after opening reduced peak RSS from 16.2 MiB to 13.4 MiB on this
 fixture. Both versions rejected an unreferenced stored entry with
@@ -2509,6 +2527,12 @@ iteration. Prefixed-wide, mixed, and all three shared-string controls
 stayed within 0.6%. All 489 integrated tests passed, including a
 comparison across all 128 ASCII bytes. The local parser commit `67d81b6`
 passed all 3,154 parser tests and all 11 workbook and LibreOffice checks.
+
+The formatted parser commit emitted identical optimized machine code to
+the timed probe. Follow-up sampling with matched counts showed direct
+string capacity-release samples fall from 47 to 33 on wide iteration and
+36 to 18 on mixed iteration. Start-tag lexing fell from 174 to 152 and
+113 to 93, respectively. The subtree builder still led row scans.
 
 Combining all three probes used 11.4–11.5% less paired CPU on plain
 and rich shared-string opening and 2.6% less on prefixed-wide iteration.
