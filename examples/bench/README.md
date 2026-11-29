@@ -1350,6 +1350,22 @@ produced byte-identical archives and passed ZIP CRC checks. All 359 raw
 stream comparisons also matched byte for byte and passed zlib decoding.
 Each arm passed 82 DEFLATE package tests and 32 workspace tests.
 
+Applying the same change to the DEFLATE RC1 package pinned by XLSX's
+published ZIP dependency used 2.2% less paired CPU on 20,000 one-row
+sheets and 1.9% less on 2,048 one-row sheets. The two large-sheet controls
+stayed within 0.5%. For a single one-row sheet the CPU median rose from
+2.86 ms to 2.98 ms. All six archive shapes matched byte for byte and
+passed CRC verification, and the candidate passed 132 XLSX tests and
+31 DEFLATE package tests. The standalone DEFLATE commit is `d227944`.
+
+On the 20,000-sheet case, median peak RSS rose from 85.1 MiB to 95.6 MiB.
+With `MallocNanoZone=0`, a repeat used 3.3% less paired CPU and peak RSS
+rose from 85.3 MiB to 92.4 MiB. Disassembly removed all four emitted
+fixed-codeword construction loops. The matched follow-up profile's
+8,751,849-byte archives matched and all 20,005 entries passed CRC checks.
+Copying during list growth led the candidate with 380 of 735 samples,
+followed by allocator page release at 154 and matchfinder zeroing at 53.
+
 Creating compressed slices when saving instead of retaining a second entry
 list after opening reduced peak RSS from 16.2 MiB to 13.4 MiB on this
 fixture. Both versions rejected an unreferenced stored entry with
