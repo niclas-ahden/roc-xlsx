@@ -2397,6 +2397,16 @@ worksheet used 79.5% less CPU, from 0.543 s to 0.112 s, at the same
 counts and typed checksums. This build used the published ZIP dependency
 with local XML and CRC32 source overrides.
 
+The combined build passed 488 package and dependency tests and all 11
+workbook and LibreOffice checks. With identical counts in follow-up
+samples, the prepared subtree builder led wide and mixed scans with
+343 of 1,652 and 220 of 1,654 direct samples. Start-tag lexing took 196
+and 121, respectively. The ZIP extraction frame included both slicing-
+by-16 CRC and inflation, so its 70 wide and 57 mixed direct samples are
+upper bounds for CRC. Shared-string opening was led by the lexical source
+fold and namespace event adapter at 593 and 285 of 1,659 direct samples.
+The ZIP extraction frame took 70 samples in that profile.
+
 Looking up format index zero once per row and reusing the result
 stayed within 1.0% of published-build CPU across five worksheet fixtures.
 The probe passed 132 tests and matched the paired scan results. It stayed
@@ -2406,6 +2416,12 @@ Classifying declarations and qualified attributes in one pass in the
 prepared parser stayed within 0.8% of its baseline across five fixtures.
 The prepared build passed 489 tests, including 273 attribute classifier
 comparisons, and matched the paired scan results. The probe stayed local.
+
+Caching proof of a stable default namespace in the shared-string callback
+kept plain, prefixed, and rich-text opening within 1.0%. The paired medians
+rose 3.3% on styles-heavy opening and 4.1% on mixed typed values, with
+variation across pairs. All 133 tests and paired result checks passed.
+The probe stayed local.
 
 In five matched trials of 32 sheets with 12,500 data rows, published roc-zip
 RC5 took 1.025 s median CPU and published RC6 took 1.024 s. Wide iteration
