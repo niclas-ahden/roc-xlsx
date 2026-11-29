@@ -23,9 +23,6 @@ jobs:
   test:
     name: Required
     uses: niclas-ahden/roc-workflows/.github/workflows/test.yml@v3
-    with:
-      # Keep the release gate on the same expect configuration as PR CI.
-      test-opt: dev
 
   draft:
     name: Draft

@@ -18,10 +18,6 @@ jobs:
   test:
     name: Required
     uses: niclas-ahden/roc-workflows/.github/workflows/test.yml@v3
-    with:
-      # RC2's optimizer crashes when compiling the combined expect suite.
-      # The reusable gate still builds examples at speed.
-      test-opt: dev
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
