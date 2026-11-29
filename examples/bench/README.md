@@ -1411,6 +1411,20 @@ large-sheet controls with the full change used 0.6–1.3% less CPU in this
 run. All four builds produced byte-identical archives and passed CRC
 verification. The full change stayed in the local ZIP commit.
 
+On the ZIP ownership and fixed-table baseline, short DEFLATE workspace
+reuse reduced paired CPU by 29.2% with explicit reuse in XLSX and 29.4%
+with the same workspace carried inside the opaque ZIP writer. The internal
+version used 17.1% less CPU for 2,048 one-row sheets and 6.2% less for 4,096
+eight-row sheets. Its 20,000-sheet peak RSS went from 58.1 MiB to 57.8 MiB.
+The two large-sheet controls used 3.3–3.5% more CPU. All archive bytes and
+CRCs matched across the four-arm, eight-order matrix.
+
+Sizing the matchfinder links to the shorter of the input length and the
+window used 7.3% less CPU for 20,000 one-row sheets, 4.4% less for 2,048
+one-row sheets, and 2.5% less for 4,096 eight-row sheets. Its large-sheet
+controls stayed within 0.3%. The first variant can replace a reusable links
+buffer on size changes, so it stayed separate from the published API.
+
 Creating compressed slices when saving instead of retaining a second entry
 list after opening reduced peak RSS from 16.2 MiB to 13.4 MiB on this
 fixture. Both versions rejected an unreferenced stored entry with
