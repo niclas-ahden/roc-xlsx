@@ -124,4 +124,4 @@ The [worksheet benchmark](examples/bench/README.md) includes a reproducible fixt
 
 ## How it is built
 
-An XLSX file is a ZIP archive of XML parts. The package uses [roc-xml](https://github.com/niclas-ahden/roc-xml) to write XML, [roc-parser](https://github.com/lukewilliamboswell/roc-parser) to read XML, and [roc-zip](https://github.com/lukewilliamboswell/roc-zip) for the archive. The library is pure Roc.
+An XLSX file is a ZIP archive of XML parts. The package writes worksheet XML directly and uses roc-xml to render package metadata. It uses roc-parser to read XML and roc-zip for the archive. The library is pure Roc. [roc-xml](https://github.com/niclas-ahden/roc-xml) · [roc-parser](https://github.com/lukewilliamboswell/roc-parser) · [roc-zip](https://github.com/lukewilliamboswell/roc-zip)
