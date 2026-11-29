@@ -2446,6 +2446,22 @@ formula-wide iteration used 2.6% and 2.0% more, respectively, and mixed
 typed values stayed within 0.8%. Counts and typed checksums matched across
 six pairs per fixture. The standalone parser commit is `3f10a21`.
 
+Routing in-element text ahead of the markup tests passed 488 integrated
+tests and 22,344 exact scanner comparisons. Paired CPU fell 2.9% on
+plain shared-string opening and 2.4% on mixed typed values. It rose 2.5%
+on prefixed shared strings and 1.6% on rich text. The probe stayed local.
+
+Boxing namespace binding state reduced the event adapter's state record
+by 32 bytes. Plain, prefixed, and rich shared-string opening used 6.0–6.6%
+more paired CPU. Mixed and styles-heavy controls stayed within 1.3%.
+The probe passed 488 integrated tests and 2,640 namespace-event
+comparisons. It stayed local.
+
+Keeping the immutable root frame out of mutable subtree parent slots
+stayed within 1.1% of the post-dispatch baseline across five worksheet
+fixtures. All 488 tests and paired result checks passed. The probe
+stayed local.
+
 Combining all three probes used 11.4–11.5% less paired CPU on plain
 and rich shared-string opening and 2.6% less on prefixed-wide iteration.
 Formula-wide iteration used 3.3% more CPU. The combined build passed 488
