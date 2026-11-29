@@ -2444,7 +2444,17 @@ by 8.7% on plain shared strings, 7.5% on prefixed XML, and 8.8% on rich
 text. Wide iteration used 2.0% less CPU. Styles-heavy opening and
 formula-wide iteration used 2.6% and 2.0% more, respectively, and mixed
 typed values stayed within 0.8%. Counts and typed checksums matched across
-six pairs per fixture. The standalone parser commit is `3f10a21`.
+six pairs per fixture. In a repeat of the two slower controls, styles-heavy
+opening used 1.4% more CPU and formula-wide iteration used 0.4% more. The
+standalone parser commit is `3f10a21`.
+
+With published ZIP and CRC32, matched follow-up samples put the lexical
+fold at 233 of 1,508 shared-string samples, down from 355 of 1,521. The
+namespace event adapter and ZIP extraction accounted for 328 and 372
+samples, respectively. Wide and mixed profiles still had subtree
+construction as their largest routine. All scan counts matched. The
+standalone parser passed 3,142 parser tests, 477 integrated tests, and
+all 11 workbook and LibreOffice checks.
 
 Routing in-element text ahead of the markup tests passed 488 integrated
 tests and 22,344 exact scanner comparisons. Paired CPU fell 2.9% on
