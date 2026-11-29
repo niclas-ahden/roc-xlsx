@@ -2428,6 +2428,21 @@ special markup used 15.2% less paired CPU on plain shared-string opening,
 values and styles-heavy opening stayed within 0.9%. The probe passed 488
 integrated tests and an exact 16,464-case parser differential, including
 event spans, limits, malformed XML, and callback rejection locations.
+Dispatch alone kept wide, prefixed-wide, and formula-wide iteration
+within 1.5% of the baseline across six additional pairs each.
+
+Follow-up sampling with dispatch alone reproduced every scan count. The
+lexical fold fell from 593 of 1,659 direct samples to 379 of 1,497 during
+shared-string opening. The namespace event adapter accounted for 291 of
+the latter samples. The prepared subtree builder still led wide and mixed
+iteration, at 300 of 1,494 and 193 of 1,490. The committed parser series
+passed all 3,153 parser tests and all 11 workbook and LibreOffice checks.
+
+Combining all three probes used 11.4–11.5% less paired CPU on plain
+and rich shared-string opening and 2.6% less on prefixed-wide iteration.
+Formula-wide iteration used 3.3% more CPU. The combined build passed 488
+tests and matched all benchmark counts. The source dispatch change was
+added to the local parser series. The other two probes stayed separate.
 
 Looking up format index zero once per row and reusing the result
 stayed within 1.0% of published-build CPU across five worksheet fixtures.
