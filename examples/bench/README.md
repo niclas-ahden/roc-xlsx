@@ -1340,6 +1340,16 @@ large-sheet controls changed by at most 1.3%. Every saved archive matched
 byte for byte and passed independent ZIP CRC checks. The shared build
 passed all 32 standalone tests and 677 package tests.
 
+Sharing the fixed Huffman tables across streams on the short-workspace
+baseline removed the native 288-entry codeword loops and the table
+allocations. Computed and literal top-level tables emitted identical
+writer machine code. The computed version used 4.1% less paired CPU for
+20,000 one-row sheets, with peak RSS rising from 58.9 MiB to 60.3 MiB.
+The two large-sheet controls stayed within 0.5%. All six workbook shapes
+produced byte-identical archives and passed ZIP CRC checks. All 359 raw
+stream comparisons also matched byte for byte and passed zlib decoding.
+Each arm passed 82 DEFLATE package tests and 32 workspace tests.
+
 Creating compressed slices when saving instead of retaining a second entry
 list after opening reduced peak RSS from 16.2 MiB to 13.4 MiB on this
 fixture. Both versions rejected an unreferenced stored entry with
