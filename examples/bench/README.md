@@ -1389,6 +1389,28 @@ samples, and the largest remaining frames were matchfinder zeroing (121),
 DEFLATE processing (99), and CRC32 (57). The three sampled archives matched
 and all 20,005 entries passed CRC verification.
 
+Applying only the ZIP ownership change to the pinned RC5 release used
+65.5% less paired CPU for 20,000 one-row sheets, from median 2.472 s to
+0.853 s. Peak RSS fell from 114.2 MiB to 61.0 MiB. The 2,048 one-row and
+4,096 eight-row workloads used 5.7% and 9.1% less CPU. All six archive
+shapes matched byte for byte and passed CRC verification. The standalone
+ZIP commit `e5060ea` passed 247 package and dependency tests and all 11
+workbook and LibreOffice checks with the other published dependencies.
+
+On the standalone build, the fresh-allocation copy path fell from 1,090 of
+2,405 samples to 1 of 772. Zeroing was the largest remaining direct frame
+at 192 samples, 189 from matchfinder setup. The two large-sheet controls
+used 0.7% and 1.7% more CPU
+in the main run and 3.6% and 1.7% more in a repeat. A 5 ms tiny case stayed
+within 0.1% on repeat.
+
+An eight-order split comparison isolated the change to the central-record
+helper. On 20,000 one-row sheets the helper alone saved 63.2% CPU, while
+changing only `Zip.add` used 6.5% more. Together they saved 65.9%. Both
+large-sheet controls with the full change used 0.6–1.3% less CPU in this
+run. All four builds produced byte-identical archives and passed CRC
+verification. The full change stayed in the local ZIP commit.
+
 Creating compressed slices when saving instead of retaining a second entry
 list after opening reduced peak RSS from 16.2 MiB to 13.4 MiB on this
 fixture. Both versions rejected an unreferenced stored entry with
