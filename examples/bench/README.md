@@ -2413,6 +2413,22 @@ attribute-free source path in separate commits. The staged package matched
 the benchmarked source byte for byte, passed all 3,153 parser tests, and
 passed the formatter check for the two changed modules.
 
+On the prepared parser with draft CRC32, recognizing adjacent `=` and
+quote bytes in attribute syntax used 4.2% less paired CPU on the wide
+fixture and 2.0% less on styles-heavy opening. Prefixed-wide and mixed
+typed values were within 1.2%. Moving the sole child out of its staging
+slot during a nested element close used 2.5–2.9% less CPU on wide and
+prefixed iteration and wide collection. Mixed and formula controls stayed
+within 0.5%. Each build passed 488 integrated tests and matched the six
+paired runs per workload.
+
+Routing ordinary start and end tags before the lexical fold's checks for
+special markup used 15.2% less paired CPU on plain shared-string opening,
+12.7% less on prefixed XML, and 10.3% less on rich text. Mixed typed
+values and styles-heavy opening stayed within 0.9%. The probe passed 488
+integrated tests and an exact 16,464-case parser differential, including
+event spans, limits, malformed XML, and callback rejection locations.
+
 Looking up format index zero once per row and reusing the result
 stayed within 1.0% of published-build CPU across five worksheet fixtures.
 The probe passed 132 tests and matched the paired scan results. It stayed
