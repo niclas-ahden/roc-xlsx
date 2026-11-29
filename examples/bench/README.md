@@ -2407,6 +2407,12 @@ upper bounds for CRC. Shared-string opening was led by the lexical source
 fold and namespace event adapter at 593 and 285 of 1,659 direct samples.
 The ZIP extraction frame took 70 samples in that profile.
 
+The prepared parser was staged as a local commit series on roc-parser
+7.0.0 (`23e44a4`), with projection, validated tag ranges, and the
+attribute-free source path in separate commits. The staged package matched
+the benchmarked source byte for byte, passed all 3,153 parser tests, and
+passed the formatter check for the two changed modules.
+
 Looking up format index zero once per row and reusing the result
 stayed within 1.0% of published-build CPU across five worksheet fixtures.
 The probe passed 132 tests and matched the paired scan results. It stayed
