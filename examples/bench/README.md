@@ -1366,6 +1366,11 @@ fixed-codeword construction loops. The matched follow-up profile's
 Copying during list growth led the candidate with 380 of 735 samples,
 followed by allocator page release at 154 and matchfinder zeroing at 53.
 
+Replacing the initial distinct-literal byte table with four bitsets stayed
+within 0.8% paired CPU on all six writer shapes. All 132 XLSX tests passed,
+and outputs matched byte for byte and passed CRC verification. The probe
+stayed local.
+
 Creating compressed slices when saving instead of retaining a second entry
 list after opening reduced peak RSS from 16.2 MiB to 13.4 MiB on this
 fixture. Both versions rejected an unreferenced stored entry with
@@ -2497,6 +2502,13 @@ Keeping the immutable root frame out of mutable subtree parent slots
 stayed within 1.1% of the post-dispatch baseline across five worksheet
 fixtures. All 488 tests and paired result checks passed. The probe
 stayed local.
+
+Materializing validated one-byte XML names from constant strings used
+3.3% less paired CPU on wide iteration and 3.1% less on formula-wide
+iteration. Prefixed-wide, mixed, and all three shared-string controls
+stayed within 0.6%. All 489 integrated tests passed, including a
+comparison across all 128 ASCII bytes. The local parser commit `67d81b6`
+passed all 3,154 parser tests and all 11 workbook and LibreOffice checks.
 
 Combining all three probes used 11.4–11.5% less paired CPU on plain
 and rich shared-string opening and 2.6% less on prefixed-wide iteration.
