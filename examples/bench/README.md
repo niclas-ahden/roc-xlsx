@@ -2389,6 +2389,24 @@ and 186, and lexical start-tag parsing accounted for 165 and 122. During
 shared-string open, the lexical source fold and ZIP CRC loop accounted
 for 416 and 391 of 1,669 direct samples.
 
+Adding CRC32 draft head `8570996` to that exact prepared reader reduced
+paired CPU by 14.3% on wide iteration, 11.5% on mixed typed values, and
+19.6% on shared-string open. Reading the first row of a stored 169 MB
+worksheet used 79.5% less CPU, from 0.543 s to 0.112 s, at the same
+324.4 MiB peak RSS. All six paired runs per workload produced the same
+counts and typed checksums. This build used the published ZIP dependency
+with local XML and CRC32 source overrides.
+
+Looking up format index zero once per row and reusing the result
+stayed within 1.0% of published-build CPU across five worksheet fixtures.
+The probe passed 132 tests and matched the paired scan results. It stayed
+local.
+
+Classifying declarations and qualified attributes in one pass in the
+prepared parser stayed within 0.8% of its baseline across five fixtures.
+The prepared build passed 489 tests, including 273 attribute classifier
+comparisons, and matched the paired scan results. The probe stayed local.
+
 In five matched trials of 32 sheets with 12,500 data rows, published roc-zip
 RC5 took 1.025 s median CPU and published RC6 took 1.024 s. Wide iteration
 and shared-string open changed by less than 1%. RC6 updates DEFLATE to RC2
