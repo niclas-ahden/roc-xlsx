@@ -1,7 +1,8 @@
-name: Test latest release on latest nightly Roc
+name: Test latest release on latest Roc
 
-# Every morning, the latest published bundle on the newest Roc nightly. Green
-# moves the recommendation in that release's notes forward.
+# Every morning, the latest published bundle on the newest Roc release and the
+# newest Roc nightly. Green moves the compatibility line in that release's
+# notes forward, and the README's Roc badge with it.
 
 on:
   schedule:
@@ -19,7 +20,9 @@ concurrency:
 jobs:
   roc-versions:
     name: 'Required: look up the release and the latest Roc'
-    uses: niclas-ahden/roc-workflows/.github/workflows/resolve-versions.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/resolve-versions.yml@v5
+    secrets:
+      RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
     with:
       release: true
 
@@ -27,8 +30,9 @@ jobs:
   test:
     name: 'Required: latest Roc'
     needs: roc-versions
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.roc-versions.outputs.mac }}
       roc: ${{ needs.roc-versions.outputs.nightly }}
       label: roc-xlsx ${{ needs.roc-versions.outputs.release }} on ${{ needs.roc-versions.outputs.nightly }}
       setup: .github/scripts/suite-setup.sh
@@ -38,8 +42,9 @@ jobs:
   other-backends:
     name: 'Optional: latest Roc, other backends'
     needs: roc-versions
-    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v3
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
     with:
+      mac: ${{ needs.roc-versions.outputs.mac }}
       roc: ${{ needs.roc-versions.outputs.nightly }}
       label: roc-xlsx ${{ needs.roc-versions.outputs.release }} on ${{ needs.roc-versions.outputs.nightly }}
       setup: .github/scripts/suite-setup.sh
@@ -47,15 +52,35 @@ jobs:
       ref: ${{ needs.roc-versions.outputs.release }}
       bundle-url: ${{ needs.roc-versions.outputs.bundle }}
 
+  roc-release:
+    name: 'Required: Roc release'
+    needs: roc-versions
+    if: needs.roc-versions.outputs.roc_release != ''
+    uses: niclas-ahden/roc-workflows/.github/workflows/suite.yml@v5
+    with:
+      mac: ${{ needs.roc-versions.outputs.mac }}
+      roc: ${{ needs.roc-versions.outputs.roc_release }}
+      label: roc-xlsx ${{ needs.roc-versions.outputs.release }} on Roc ${{ needs.roc-versions.outputs.roc_release }}
+      setup: .github/scripts/suite-setup.sh
+      ref: ${{ needs.roc-versions.outputs.release }}
+      bundle-url: ${{ needs.roc-versions.outputs.bundle }}
+
+  # Names whichever of the two went green, and keeps yesterday's claim for one
+  # that went red. Redeploys the docs when the line changes, for the README's
+  # Roc badge.
   recommend:
     name: Recommend this Roc in the release notes
-    needs: [roc-versions, test]
+    needs: [roc-versions, test, roc-release]
+    if: ${{ !cancelled() && (needs.test.result == 'success' || needs.roc-release.result == 'success') }}
     permissions:
       contents: write
-    uses: niclas-ahden/roc-workflows/.github/workflows/name-nightly.yml@v3
+      actions: write
+    uses: niclas-ahden/roc-workflows/.github/workflows/name-roc.yml@v5
     with:
       release: ${{ needs.roc-versions.outputs.release }}
-      nightly: ${{ needs.roc-versions.outputs.nightly }}
+      roc-release: ${{ needs.roc-release.result == 'success' && needs.roc-versions.outputs.roc_release || '' }}
+      nightly: ${{ needs.test.result == 'success' && needs.roc-versions.outputs.nightly || '' }}
+      docs-workflow: deploy-docs.yml
 
   name-commit-range:
     name: Name the Roc commit range that broke it
